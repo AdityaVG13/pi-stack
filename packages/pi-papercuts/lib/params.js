@@ -1,106 +1,75 @@
-import { isString, isObject } from "./decode.js";
+import { isString, isObject, wireText } from "./decode.js";
 import { truncateBytes } from "./store.js";
-import { SEVERITIES, SCHEMA_TARGETS, LIST_STATUSES, LIST_FORMATS, WIRE_ACTIONS, ALLOWED_FIELDS, MAX_EVIDENCE_FIELD_BYTES } from "./vocab.js";
-import { errorEnvelope } from "./contract.js";
+import { SEVERITIES, SCHEMA_TARGETS, LIST_STATUSES, LIST_FORMATS, actionName, COMMANDS, MAX_EVIDENCE_FIELD_BYTES } from "./vocab.js";
+import { errorEnvelope, PapercutsParams } from "./contract.js";
 
-const usage = (message, fix) => errorEnvelope("usage", message, fix);
+/**
+ * @typedef {{note:string, cmd?:never, exit?:never, stderr?:never} | {note?:never, cmd?:string, exit?:number, stderr?:string}} Evidence
+ * @typedef {typeof SEVERITIES[number]} Severity
+ * @typedef {{file?:string, agent?:string} & (
+ *   {action:"add", text:string, tags?:string[], severity:Severity, evidence?:Evidence} |
+ *   {action:"resolve", ids:string[], note:string|null} |
+ *   {action:"list", status:typeof LIST_STATUSES[number], tag?:string, severity?:Severity, limit:number, format:typeof LIST_FORMATS[number]} |
+ *   {action:"doctor"} | {action:"prune"})} StorageRequest
+ * @typedef {StorageRequest | {action:"schema", target:typeof SCHEMA_TARGETS[number]}} Command
+ */
+const actionHelp = "Use action: " + Object.keys(COMMANDS).join("|") + ".";
 
-const accepted = (value) => ({ ok: true, value });
+const usage = (message, fix = actionHelp) => errorEnvelope("usage", message, fix);
 
-const actionHelp = "Use action: add|list|resolve|prune|doctor|schema.";
+const cap = value => truncateBytes(value, MAX_EVIDENCE_FIELD_BYTES);
 
-const WIRE_FIELDS = new Set(Object.values(ALLOWED_FIELDS).flatMap((fields) => [...fields]));
+const strings = ["text", "evidence", "cmd", "stderr", "agent", "file", "note", "tag"];
 
-const STRING_FIELDS = ["text", "evidence", "cmd", "stderr", "agent", "file", "note", "tag"];
+/** @param {Command} value @returns {{ok:true, value:Command}} */
+const accepted = value => ({ ok: true, value });
 
-function normalizeSeverity(value) {
-  if (value == null || value === "") return "minor";
+function add({ text, tags, severity, evidence, cmd, exit, stderr, agent, file }) {
+  if (!text?.trim()) return usage("papercuts add requires non-empty 'text'.", "papercuts({action:'add', text:'<what you hit + what would have prevented it>'})");
 
-  return SEVERITIES.includes(value) ? value : null;
+  if (severity === undefined || severity === "") severity = "minor";
+
+  if (!SEVERITIES.includes(severity)) return usage(`severity must be ${SEVERITIES.join("|")}.`, "papercuts({action:'add', text:'…', severity:'minor'})");
+  const tool = cmd !== undefined || exit !== undefined || stderr !== undefined;
+
+  if (evidence && tool) return usage("evidence free-note XOR tool-failure fields (cmd/exit/stderr); do not mix.", "Use evidence:'…' alone, or cmd/exit/stderr without evidence.");
+
+  if (exit !== undefined && !Number.isInteger(exit)) return usage("exit must be an integer when provided.", "papercuts({action:'add', text:'…', exit:1})");
+  const details = {};
+
+  if (cmd !== undefined) details.cmd = cap(cmd);
+
+  if (exit !== undefined) details.exit = exit;
+
+  if (stderr !== undefined) details.stderr = cap(stderr);
+
+  return accepted({ action: "add", text, tags, severity, evidence: evidence ? { note: cap(evidence) } : tool ? details : undefined, agent, file });
 }
 
-function toolEvidence(params) {
-  if (params.exit !== undefined && !Number.isInteger(params.exit)) {
-    return usage("exit must be an integer when provided.", "papercuts({action:'add', text:'…', exit:1})");
-  }
-
-  const evidence = {};
-
-  if (params.cmd !== undefined) evidence.cmd = truncateBytes(String(params.cmd), MAX_EVIDENCE_FIELD_BYTES);
-
-  if (params.exit !== undefined) evidence.exit = params.exit;
-
-  if (params.stderr !== undefined) evidence.stderr = truncateBytes(String(params.stderr), MAX_EVIDENCE_FIELD_BYTES);
-
-  return { ok: true, evidence };
-}
-
-/** Evidence is free-note XOR tool-failure; caps apply once at this trust edge. */
-function parseEvidence(params) {
-  const note = params.evidence;
-  const hasNote = note != null && note !== "";
-  const hasTool = params.cmd !== undefined || params.exit !== undefined || params.stderr !== undefined;
-
-  if (hasNote && hasTool) return usage("evidence free-note XOR tool-failure fields (cmd/exit/stderr); do not mix.", "Use evidence:'…' alone, or cmd/exit/stderr without evidence.");
-
-  if (!hasNote) return hasTool ? toolEvidence(params) : { ok: true, evidence: undefined };
-
-  if (!isString(note)) return usage("evidence free-note must be a string.", "papercuts({action:'add', text:'…', evidence:'what failed'})");
-
-  return { ok: true, evidence: { note: truncateBytes(note, MAX_EVIDENCE_FIELD_BYTES) } };
-}
-
-function parseAdd(params) {
-  if (!params.text || !String(params.text).trim()) return usage("papercuts add requires non-empty 'text'.", "papercuts({action:'add', text:'<what you hit + what would have prevented it>'})");
-  const severity = normalizeSeverity(params.severity);
-
-  if (severity === null) return usage(`severity must be ${SEVERITIES.join("|")}.`, "papercuts({action:'add', text:'…', severity:'minor'})");
-  const evidence = parseEvidence(params);
-
-  if (!evidence.ok) return evidence;
-
-  return accepted({ action: "add", text: String(params.text), tags: params.tags, severity, evidence: evidence.evidence, agent: params.agent, file: params.file });
-}
-
-function listSeverity(value) {
-  if (value === undefined || value === "") return accepted(undefined);
-  const severity = normalizeSeverity(value);
-
-  return severity === null
-    ? usage(`list severity must be ${SEVERITIES.join("|")}.`, "papercuts({action:'list', severity:'major'})")
-    : accepted(severity);
-}
-
-function parseList(params) {
-  const status = params.status ?? "open";
+function list(params) {
+  const { status = "open", format = "json", limit = 50, tag, agent, file } = params;
+  const severity = params.severity === "" ? undefined : params.severity;
 
   if (!LIST_STATUSES.includes(status)) return usage("list status must be open|resolved|all.", "papercuts({action:'list', status:'open'})");
-  const format = params.format ?? "json";
 
   if (!LIST_FORMATS.includes(format)) return usage("list format must be json|md.", "papercuts({action:'list', format:'json'})");
-  const severity = listSeverity(params.severity);
 
-  if (!severity.ok) return severity;
-  const limit = params.limit ?? 50;
+  if (severity !== undefined && !SEVERITIES.includes(severity)) return usage(`list severity must be ${SEVERITIES.join("|")}.`, "papercuts({action:'list', severity:'major'})");
 
   if (!Number.isInteger(limit) || limit < 0) return usage("list limit must be an integer >= 0.", "papercuts({action:'list', limit:50})");
 
-  return accepted({ action: "list", status, tag: params.tag, agent: params.agent, severity: severity.value, limit, format, file: params.file });
+  return accepted({ action: "list", status, tag, agent, severity, limit, format, file });
 }
 
-function parseResolve(params) {
-  const ids = params.ids ?? [];
-
+function resolve({ ids, note = null, agent, file }) {
   if (!Array.isArray(ids) || !ids.length) return usage("papercuts resolve requires 'ids' (one or more pc_ id prefixes, ≥4 hex).", "papercuts({action:'resolve', ids:['pc_9f2c'], note:'fixed'})");
 
-  for (const id of ids) {
-    if (!isString(id) || !id.length) return usage("resolve ids must be non-empty strings.", "papercuts({action:'resolve', ids:['pc_9f2c']})");
-  }
+  if (!Array.from(ids).every(id => isString(id) && id.length)) return usage("resolve ids must be non-empty strings.", "papercuts({action:'resolve', ids:['pc_9f2c']})");
 
-  return accepted({ action: "resolve", ids, note: params.note ?? null, agent: params.agent, file: params.file });
+  return accepted({ action: "resolve", ids, note, agent, file });
 }
 
-function parseSchema(params) {
+function schema(params) {
   const target = params.target ?? "all";
 
   if (!SCHEMA_TARGETS.includes(target)) return usage(`schema target must be ${SCHEMA_TARGETS.join("|")} (got ${JSON.stringify(target)}).`, "papercuts({action:'schema', target:'all'})");
@@ -108,42 +77,40 @@ function parseSchema(params) {
   return accepted({ action: "schema", target });
 }
 
-const PARSERS = {
-  add: parseAdd, list: parseList, resolve: parseResolve, schema: parseSchema,
-  doctor: (params) => accepted({ action: "doctor", file: params.file }),
-  prune: (params) => accepted({ action: "prune", file: params.file }),
+/** @satisfies {Record<keyof typeof COMMANDS, (input:never) => ReturnType<typeof accepted> | ReturnType<typeof usage>>} */
+const parsers = {
+  add, list, resolve, schema,
+  prune: ({ file }) => accepted({ action: "prune", file }),
+  doctor: ({ file }) => accepted({ action: "doctor", file }),
 };
 
-/** Null placeholders are absent; reject foreign fields before action-specific parsing. */
-export function parsePapercutsParams(params) {
-  if (!isObject(params)) return usage("papercuts params must be an object.", "papercuts({action:'add', text:'…'})");
-  const unknown = Object.keys(params).filter((key) => !WIRE_FIELDS.has(key));
+/** @returns {ReturnType<typeof accepted> | ReturnType<typeof errorEnvelope>} */
+export function parsePapercutsParams(input) {
+  if (!isObject(input)) return usage("papercuts params must be an object.", "papercuts({action:'add', text:'…'})");
+  const unknown = Object.keys(input).filter(key => !Object.hasOwn(PapercutsParams.properties, key));
 
-  if (unknown.length) return usage(`Unknown papercuts field(s): ${unknown.join(", ")}.`, actionHelp);
-  params = Object.fromEntries(Object.entries(params).filter(([, value]) => value !== null));
-  const action = params.action;
+  if (unknown.length) return usage(`Unknown papercuts field(s): ${unknown.join(", ")}.`);
+  const params = Object.fromEntries(Object.entries(input).filter(([, value]) => value !== null));
+  const { action, tags } = params;
 
-  if (action == null || action === "") return usage("papercuts requires 'action'.", actionHelp);
+  if (action == null || action === "") return usage("papercuts requires 'action'.");
 
-  if (!WIRE_ACTIONS.includes(action)) return usage(`Unknown papercuts action '${action}'.`, actionHelp);
-  const family = action === "log" ? "add" : action;
-  const allow = ALLOWED_FIELDS[family];
-  const foreign = Object.keys(params).filter((key) => !allow.has(key));
+  const family = actionName(action);
 
-  if (foreign.length) return illegalFields(action, family, allow, foreign);
+  if (!isString(action) || !Object.hasOwn(COMMANDS, family)) return usage(`Unknown papercuts action '${wireText(action)}'.`);
+  const { fields } = COMMANDS[family];
+  const foreign = Object.keys(params).filter(key => key !== "action" && !fields.includes(key));
 
-  for (const field of STRING_FIELDS) {
-    if (params[field] === undefined) continue;
+  if (foreign.length) return usage(`Illegal field(s) for action '${action}': ${foreign.join(", ")}.`, `For ${family}, only: ${fields.join(", ")}.`);
 
-    if (!isString(params[field])) return usage(`${field} must be a string when provided.`, actionHelp);
-    params[field] = String(params[field]);
+  for (const key of strings) {
+    if (params[key] === undefined) continue;
+
+    if (!isString(params[key])) return usage(`${key} must be a string when provided.`);
+    params[key] = String(params[key]);
   }
 
-  if (params.tags !== undefined && (!Array.isArray(params.tags) || !Array.from(params.tags).every(isString))) return usage("tags must be an array of strings.", "papercuts({action:'add', text:'…', tags:['tooling']})");
+  if (tags !== undefined && (!Array.isArray(tags) || !Array.from(tags).every(isString))) return usage("tags must be an array of strings.", "papercuts({action:'add', text:'…', tags:['tooling']})");
 
-  return PARSERS[family](params);
-}
-
-function illegalFields(action, family, allow, foreign) {
-  return usage(`Illegal field(s) for action '${action}': ${foreign.join(", ")}.`, `For ${family}, only: ${[...allow].filter((key) => key !== "action").join(", ") || "(none)"}.`);
+  return parsers[family](params);
 }

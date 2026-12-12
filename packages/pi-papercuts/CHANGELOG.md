@@ -2,6 +2,10 @@
 
 ## 0.4.4
 
+- Use one command table for validation and schema receipts. Keep per-request overrides out of worker globals.
+- Group resolve lookups by prefix length, sort with precomputed timestamps and cap UTF-8 fields without splitting characters.
+- Handle malformed action values as usage errors even during terminal replay.
+
 ### Fixed
 
 - Restore custom calls and action-specific receipts on Pi, including list filters and schema targets, while preserving OMP expansion ([#5](https://github.com/AdityaVG13/pi-stack/issues/5)).

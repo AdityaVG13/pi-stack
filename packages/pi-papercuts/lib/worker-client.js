@@ -1,81 +1,71 @@
 import { Worker } from "node:worker_threads";
 import { ENV_KEYS } from "./vocab.js";
 
-// A lazy, registration-owned worker keeps synchronous parsing and durable fsync off
-// the UI thread. Nothing is started at extension registration or for schema.
 export function createActionExecutor(url = new URL("./worker.js", import.meta.url)) {
-  let current, nextId = 0;
+  let current;
 
   function start() {
-    // Shipped ESM needs no host eval/test/loader flags in the worker.
     const worker = new Worker(url, { execArgv: [] });
-    const session = { worker, pending: new Map(), closing: false };
-    session.closed = new Promise(resolve => {
-      worker.on("exit", code => {
-        for (const request of session.pending.values()) request.reject(new Error(`Papercuts worker exited before returning a receipt (${code})`));
-        session.pending.clear();
+    const pending = new Map();
+    const { promise: closed, resolve } = Promise.withResolvers();
+    const session = { worker, pending, closed, closing: false, nextId: 0 };
 
-        if (current === session) current = undefined;
-        resolve();
-      });
-    });
-    worker.on("error", error => {
-      for (const request of session.pending.values()) request.reject(error);
-      session.pending.clear();
+    function fail(error) {
+      for (const request of pending.values()) request.reject(error);
+      pending.clear();
 
       if (current === session) current = undefined;
+    }
+
+    worker.once("error", fail);
+    worker.once("exit", code => {
+      fail(new Error(`Papercuts worker exited before returning a receipt (${code})`));
+      resolve(undefined);
     });
     worker.on("message", ({ id, result, error }) => {
-      const request = session.pending.get(id);
+      const request = pending.get(id);
 
-      if (!request) return;
-      session.pending.delete(id);
-
-      if (error) request.reject(Object.assign(new Error(error.message), { code: error.code }));
-      else request.resolve(result);
-
-      if (!session.pending.size && !session.closing) worker.unref();
+      if (error) request?.reject(Object.assign(new Error(error.message), { code: error.code }));
+      else request?.resolve(result);
     });
-    worker.unref();
 
     return session;
   }
 
-  function run(params, cwd, signal) {
-    if (signal?.aborted) return Promise.reject(new Error("Papercuts cancelled before dispatch"));
+  /** @param {import("./params.js").StorageRequest} params */
+  async function run(params, cwd, signal) {
+    if (signal?.aborted) throw new Error("Papercuts cancelled before dispatch");
 
-    if (current?.closing) return Promise.reject(Object.assign(new Error("Papercuts is shutting down; no new work accepted"), { code: "busy" }));
+    if (current?.closing) throw Object.assign(new Error("Papercuts is shutting down; no new work accepted"), { code: "busy" });
     const session = current ??= start();
-    const id = ++nextId;
-    const env = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
+    const id = ++session.nextId;
+    const env = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
+    const request = Promise.withResolvers();
+    session.pending.set(id, request);
+    session.worker.ref();
 
-    return new Promise((resolve, reject) => {
-      session.pending.set(id, { resolve, reject });
-      session.worker.ref();
+    try {
+      session.worker.postMessage({ id, params, cwd, env });
 
-      try { session.worker.postMessage({ id, params, cwd, env }); }
-      catch (error) {
-        session.pending.delete(id);
+      return await request.promise;
+    } finally {
+      session.pending.delete(id);
 
-        if (!session.pending.size) session.worker.unref();
-        reject(error);
-      }
-    });
+      if (!session.pending.size && !session.closing) session.worker.unref();
+    }
   }
 
   function close() {
     if (!current) return Promise.resolve();
-    const session = current;
 
-    if (!session.closing) {
-      session.closing = true;
-      session.worker.ref();
-      // FIFO delivery drains accepted transactions before closing. Never terminate
-      // a worker in the middle of append/fsync/prune, including on cancellation.
-      session.worker.postMessage({ stop: true });
+    if (!current.closing) {
+      current.closing = true;
+      current.worker.ref();
+      // FIFO delivery drains accepted transactions before closing. Never interrupt fsync.
+      current.worker.postMessage({ stop: true });
     }
 
-    return session.closed;
+    return current.closed;
   }
 
   return { run, close };

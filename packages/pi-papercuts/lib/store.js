@@ -1,21 +1,13 @@
+// JSONL wire format from treygoff24/papercuts (MIT). IDs are content addressed;
+// readers tolerate torn lines and only explicit prune rewrites history.
 import { isString, isObject } from "./decode.js";
 import { SEVERITIES, MAX_TEXT_BYTES } from "./vocab.js";
-/**
- * pi-papercuts core store — append-only JSONL papercut log.
- *
- * Faithful reimplementation of treygoff24/papercuts (MIT) as a pure Node module so the
- * pi package needs no Rust toolchain. Same on-disk contract: `.papercuts.jsonl` at the
- * git root, `pc_` + 12-hex content-addressed IDs, resolve events linked by cut id,
- * first-wins dedupe, tolerant reads. Prune archives history before rewriting the log.
- */
-
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 
-/** Highest severity first in sort (blocker=0 … minor=2). Derived from SEVERITIES only. */
-const SEVERITY_RANK = new Map([...SEVERITIES].reverse().map((s, i) => [s, i]));
+/** @typedef {{kind:"cut", id:string, ts?:string, agent?:string, severity?:string, text?:string, tags?:string[]} | {kind:"resolve", id:string, ts?:string, agent?:string, note?:string|null}} LogEvent */
 
 /** JSON tuple framing preserves tag boundaries and escapes lone UTF-16 surrogates. */
 export function cutId(ts, agent, text, severity, tags) {
@@ -24,61 +16,36 @@ export function cutId(ts, agent, text, severity, tags) {
   return `pc_${createHash("sha256").update(preimage, "utf8").digest("hex").slice(0, 12)}`;
 }
 
-/**
- * Log-file discovery order: explicit --file, PAPERCUTS_FILE, nearest .git (dir or file)
- * walking up from cwd → <root>/.papercuts.jsonl, else $HOME/.papercuts/log.jsonl.
- */
+/** @param {{file?:string, cwd?:string, env?:NodeJS.ProcessEnv}} [options] */
 export function resolveLogPath({ file, cwd, env } = {}) {
-  const e = env ?? process.env;
-
   const base = path.resolve(cwd ?? process.cwd());
+  const override = file || (env ?? process.env).PAPERCUTS_FILE;
 
-  if (file) return path.resolve(base, file);
+  if (override) return path.resolve(base, override);
 
-  if (e.PAPERCUTS_FILE) return path.resolve(base, e.PAPERCUTS_FILE);
-  let dir = base;
-
-  while (true) {
+  for (let dir = base; ; dir = path.dirname(dir)) {
     if (fs.existsSync(path.join(dir, ".git"))) return path.join(dir, ".papercuts.jsonl");
-    const parent = path.dirname(dir);
 
-    if (parent === dir) break;
-    dir = parent;
+    if (dir === path.dirname(dir)) return path.join(os.homedir(), ".papercuts", "log.jsonl");
   }
-
-  return path.join(os.homedir(), ".papercuts", "log.jsonl");
 }
-
-/** Legal wire event kinds only. Anything else is torn at the read boundary. */
-const EVENT_KINDS = ["cut", "resolve"];
 
 // Legacy records may omit fields; present values consumed by list/UI must be text.
 const TEXT_FIELDS = { cut: ["ts", "agent", "text", "severity"], resolve: ["ts", "agent"] };
 
-/**
- * Parse one JSONL line into a ParsedEvent or reject.
- * Empty/whitespace lines are empty (not torn). Bad JSON, kind, ID, tags or text fields fail.
- * fold() only accepts events that passed this parser.
- */
+/** @returns {{ok:true, event:LogEvent} | {ok:false, reason:string}} */
 export function parseEvent(line) {
   const trimmed = isString(line) ? line.trim() : "";
 
   if (!trimmed) return { ok: false, reason: "empty" };
   let parsed;
 
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch {
-    return { ok: false, reason: "json" };
-  }
+  try { parsed = JSON.parse(trimmed); }
+  catch { return { ok: false, reason: "json" }; }
 
-  if (!parsed || !isObject(parsed)) {
-    return { ok: false, reason: "not_object" };
-  }
+  if (!isObject(parsed)) return { ok: false, reason: "not_object" };
 
-  if (!EVENT_KINDS.includes(parsed.kind)) {
-    return { ok: false, reason: "illegal_kind" };
-  }
+  if (parsed.kind !== "cut" && parsed.kind !== "resolve") return { ok: false, reason: "illegal_kind" };
 
   if (!isString(parsed.id) || !parsed.id.length) return { ok: false, reason: "invalid_id" };
 
@@ -91,36 +58,40 @@ export function parseEvent(line) {
   return { ok: true, event: parsed };
 }
 
-/** Reads skip malformed records without rewriting raw lines; I/O failures still throw. */
-export function readEvents(filePath) {
-  // Inspect the opened descriptor, not a preflight pathname that can change.
-  // Nonblocking open prevents a FIFO from stalling the host before fstat.
-  let fd, raw;
+function failure(message, code = "usage") {
+  return Object.assign(new Error(message), { code });
+}
+
+function checkRegular(st, file) {
+  if (st.isFIFO()) throw failure("papercuts log path is a FIFO/pipe (would hang): " + file);
+
+  if (!st.isFile()) throw failure("papercuts log path is not a regular file: " + file);
+}
+
+function readLog(file) {
+  // Nonblocking open, then inspect the descriptor: the path could be swapped for a FIFO.
+  let fd;
 
   try {
-    fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
-    const st = fs.fstatSync(fd);
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+    checkRegular(fs.fstatSync(fd), file);
 
-    if (st.isFIFO()) {
-      throw Object.assign(new Error("papercuts log path is a FIFO/pipe (would hang): " + filePath), { code: "usage" });
-    }
-
-    if (!st.isFile()) throw Object.assign(new Error("papercuts log path is not a regular file: " + filePath), { code: "usage" });
-    raw = fs.readFileSync(fd);
+    return fs.readFileSync(fd);
   } catch (error) {
-    if (error.code === "ENOENT") {
-      const link = fs.lstatSync(filePath, { throwIfNoEntry: false });
+    if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+    const link = fs.lstatSync(file, { throwIfNoEntry: false });
 
-      if (!link) return { events: [], tornLines: 0 };
+    if (!link) return Buffer.alloc(0);
 
-      if (link.isSymbolicLink()) throw Object.assign(new Error("dangling papercuts log symlink: " + filePath), { code: "usage" });
-    }
-
+    if (link.isSymbolicLink()) throw failure("dangling papercuts log symlink: " + file);
     throw error;
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
   }
+}
 
+export function readEvents(filePath) {
+  const raw = readLog(filePath);
   const events = [];
   let tornLines = 0;
   const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -139,47 +110,36 @@ export function readEvents(filePath) {
 
     const result = parseEvent(line);
 
-    if (!result.ok) {
-      if (result.reason !== "empty") tornLines++;
-      continue;
-    }
-
-    events.push(result.event);
+    if (result.ok) events.push(result.event);
+    else if (result.reason !== "empty") tornLines++;
   }
 
   return { events, tornLines };
 }
 
-/**
- * Fold *parsed* events into list items: dedupe cuts (first-wins), link resolves by cut id.
- * Callers must pass events from readEvents / parseEvent only (kind already cut|resolve).
- */
+/** @param {LogEvent[]} events */
 export function fold(events) {
-  const resolves = new Map();
+  const items = new Map(), resolutions = new Map();
 
-  for (const e of events) if (e.kind === "resolve" && !resolves.has(e.id)) resolves.set(e.id, e);
-  const items = [];
-  const seen = new Set();
+  // First event of each kind wins, even when a resolve precedes its cut.
+  for (const event of events) {
+    const { id } = event;
 
-  for (const e of events) {
-    if (e.kind !== "cut") continue;
-
-    if (seen.has(e.id)) continue;
-    seen.add(e.id);
-    const res = resolves.get(e.id);
-
-    const item = {
-      ...e,
-      status: res ? "resolved" : "open",
-    };
-
-    if (res) item.resolution = { ts: res.ts, agent: res.agent, note: res.note };
-    items.push(item);
+    if (event.kind === "cut") {
+      if (!items.has(id)) items.set(id, { ...event, status: "open" });
+    } else if (!resolutions.has(id)) resolutions.set(id, event);
   }
 
-  return items;
-}
+  for (const [id, { ts, agent, note }] of resolutions) {
+    const item = items.get(id);
 
+    if (!item) continue;
+    item.status = "resolved";
+    item.resolution = { ts, agent, note };
+  }
+
+  return Array.from(items.values());
+}
 
 const MAX_TAGS = 32;
 
@@ -200,58 +160,21 @@ export function normalizeTags(tags) {
   return out;
 }
 
-/**
- * Ensure path is usable as an append-only log: missing is OK; existing must be a regular file.
- * Rejects directories, FIFOs, and device nodes (hangs / silent loss).
- */
-function ensureWritableLog(filePath) {
-  if (!fs.existsSync(filePath)) return { ok: true };
-  let st;
+function writablePath(file) {
+  const link = fs.lstatSync(file, { throwIfNoEntry: false });
+  const st = link?.isSymbolicLink() ? fs.statSync(file, { throwIfNoEntry: false }) : link;
 
-  try {
-    st = fs.statSync(filePath);
-  } catch (error) {
-    return { ok: false, code: "io", message: error instanceof Error ? error.message : String(error) };
-  }
+  if (link && !st) throw failure("dangling papercuts log symlink: " + file);
 
-  if (st.isDirectory()) {
-    return { ok: false, code: "usage", message: "papercuts log path is a directory: " + filePath };
-  }
+  if (st?.isDirectory()) throw failure("papercuts log path is a directory: " + file);
 
-  if (st.isFIFO()) {
-    return { ok: false, code: "usage", message: "papercuts log path is a FIFO/pipe (would hang): " + filePath };
-  }
+  if (st) checkRegular(st, file);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const canonical = st ? fs.realpathSync(file) : path.join(fs.realpathSync(path.dirname(file)), path.basename(file));
 
-  if (!st.isFile()) {
-    return { ok: false, code: "usage", message: "papercuts log path is not a regular file: " + filePath };
-  }
+  if (/\.lock$/i.test(canonical)) throw failure(`papercuts log/archive paths must not use the reserved .lock suffix: ${file}`);
 
-  return { ok: true };
-}
-
-function writablePath(filePath) {
-  const link = fs.lstatSync(filePath, { throwIfNoEntry: false });
-
-  if (link?.isSymbolicLink() && !fs.existsSync(filePath)) {
-    throw Object.assign(new Error(`dangling papercuts log symlink: ${filePath}`), { code: "usage" });
-  }
-
-  const check = ensureWritableLog(filePath);
-
-  if (!check.ok) throw Object.assign(new Error(check.message), { code: check.code });
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-
-  const canonical = fs.existsSync(filePath)
-    ? fs.realpathSync(filePath)
-    : path.join(fs.realpathSync(path.dirname(filePath)), path.basename(filePath));
-
-  if (/\.lock$/i.test(canonical)) {
-    throw Object.assign(new Error(`papercuts log/archive paths must not use the reserved .lock suffix: ${filePath}`), { code: "usage" });
-  }
-
-  if (fs.existsSync(canonical) && fs.statSync(canonical).nlink !== 1) {
-    throw Object.assign(new Error(`papercuts log must not have hard-link aliases: ${filePath}`), { code: "usage" });
-  }
+  if ((fs.statSync(canonical, { throwIfNoEntry: false })?.nlink ?? 1) !== 1) throw failure(`papercuts log must not have hard-link aliases: ${file}`);
 
   return canonical;
 }
@@ -269,9 +192,7 @@ function withLogLocks(paths, action) {
 
       try { fd = fs.openSync(lock, "wx", 0o600); }
       catch (error) {
-        if (error.code === "EEXIST") {
-          throw Object.assign(new Error(`papercuts log busy; inspect lock ${lock}`), { code: "busy" });
-        }
+        if (error instanceof Error && "code" in error && error.code === "EEXIST") throw failure("papercuts log busy; inspect lock " + lock, "busy");
 
         throw error;
       }
@@ -320,39 +241,35 @@ export function appendEvents(filePath, events) {
   return withLogLocks([filePath], (file) => appendUnlocked(file, events));
 }
 
-/** severity-first (blocker > major > minor), then newest first. */
+// Parse offsets and optional fractions once, not on every sort comparison.
 export function sortItems(items) {
-  return [...items].sort((a, b) => {
-    const sev = (SEVERITY_RANK.get(a.severity) ?? 99) - (SEVERITY_RANK.get(b.severity) ?? 99);
+  const keys = items.map(item => {
+    const raw = item.ts ?? "";
+    const time = Date.parse(raw);
 
-    if (sev !== 0) return sev;
-
-    // RFC3339 offsets and optional fractions need chronological, not lexical order.
-    const aText = a.ts ?? "", bText = b.ts ?? "";
-    const aTime = Date.parse(aText), bTime = Date.parse(bText);
-    const aDated = Number.isFinite(aTime), bDated = Number.isFinite(bTime);
-
-    if (aDated && bDated) return bTime - aTime;
-
-    if (aDated !== bDated) return aDated ? -1 : 1;
-
-    // Preserve opaque legacy values; missing timestamps remain last.
-    return bText < aText ? -1 : bText > aText ? 1 : 0;
+    return { item, severity: SEVERITIES.indexOf(item.severity), time: Number.isNaN(time) ? -Infinity : time, raw };
   });
+
+  keys.sort((a, b) => {
+    if (a.severity !== b.severity) return b.severity - a.severity;
+
+    if (a.time !== b.time) return b.time - a.time;
+
+    if (a.time !== -Infinity || a.raw === b.raw) return 0;
+
+    return a.raw < b.raw ? 1 : -1;
+  });
+
+  return keys.map(key => key.item);
 }
 
-/**
- * Compact the log: archive every event belonging to a resolved cut into
- * `<log>.archive.jsonl` (append-only history preserved), atomically rewrite
- * the main log with only open-cut events. Unlike reads, this removes torn
- * raw lines from disk. Returns counts + the archive path.
- */
+/** @param {string} filePath @param {{archivePath?: string}} [options] */
 export function prune(filePath, { archivePath } = {}) {
   const target = archivePath ??
     (filePath.endsWith(".jsonl") ? `${filePath.slice(0, -6)}.archive.jsonl` : `${filePath}.archive.jsonl`);
 
   return withLogLocks([filePath, target], (file, archiveFile) => {
-    if (file === archiveFile) throw Object.assign(new Error("archive must differ from the log"), { code: "usage" });
+    if (file === archiveFile) throw failure("archive must differ from the log");
 
     return pruneUnlocked(file, archiveFile);
   });
@@ -398,76 +315,50 @@ export function truncateText(text) {
   return truncateBytes(text, MAX_TEXT_BYTES);
 }
 
-/** Cap UTF-8 byte length without splitting pairs or repairing lone surrogates. */
+const encoder = new TextEncoder();
+
 export function truncateBytes(text, maxBytes) {
   const value = String(text);
 
   if (Buffer.byteLength(value, "utf-8") <= maxBytes) return value;
-  let bytes = 0, end = 0;
+  // encodeInto reports how much of the original UTF-16 fits. Do not decode
+  // its buffer: distinct lone surrogates must still hash to distinct IDs.
+  const { read } = encoder.encodeInto(value, new Uint8Array(Math.max(0, maxBytes)));
 
-  // Slice the original UTF-16: a Buffer round-trip would replace lone surrogates,
-  // collapsing distinct retained text/tags before their content-addressed ID.
-  for (const char of value) {
-    const point = char.codePointAt(0);
-    const width = point <= 0x7f ? 1 : point <= 0x7ff ? 2 : point <= 0xffff ? 3 : 4;
-
-    if (bytes + width > maxBytes) break;
-    bytes += width;
-    end += char.length;
-  }
-
-  return value.slice(0, end);
+  return value.slice(0, read);
 }
 
-/**
- * Find cut ids matching a prefix.
- * Requires pc_ + at least 4 hex digits. Ambiguous prefixes are reported (not first-wins).
- */
 export function matchIds(items, prefixes) {
-  const requests = prefixes.map((raw) => {
-    const lower = raw.toLowerCase();
-    const hex = lower.startsWith("pc_") ? lower.slice(3) : lower;
+  const buckets = new Map(), widths = new Set();
 
-    return { raw, norm: /^[0-9a-f]{4,}$/.test(hex) ? `pc_${hex}` : null };
+  const requests = prefixes.map(raw => {
+    const hex = raw.toLowerCase().replace(/^pc_/, "");
+    const key = "pc_" + hex;
+
+    if (/^[0-9a-f]{4,}$/.test(hex)) {
+      widths.add(key.length);
+      buckets.set(key, []);
+    }
+
+    return { raw, key };
   });
 
-  const widths = new Set(requests.filter((request) => request.norm).map((request) => request.norm.length));
-  let index;
-
-  // Common-width batches scan the cuts once, retaining every prefix hit in log
-  // order. Full IDs are still prefixes: longer legacy IDs can make them ambiguous.
-  if (requests.length > 1 && widths.size === 1) {
-    const width = widths.values().next().value;
-    index = new Map();
-
-    // Only requested prefixes need buckets; unrelated cuts retain no references.
-    for (const { norm } of requests) if (norm) index.set(norm, []);
-
+  // Even full IDs are prefixes of legacy IDs. Group by width, not by request.
+  for (const width of widths) {
     for (const item of items) {
-      const hits = index.get(item.id.slice(0, width));
-
-      if (hits) hits.push(item);
+      if (item.id.length >= width) buckets.get(item.id.slice(0, width))?.push(item);
     }
   }
 
-  const found = [], missing = [], ambiguous = [];
-  const seen = new Set();
+  const found = new Map(), missing = [], ambiguous = [];
 
-  for (const { raw, norm } of requests) {
-    if (!norm) {
-      missing.push(raw);
-      continue;
-    }
+  for (const { raw, key } of requests) {
+    const hits = buckets.get(key);
 
-    const hits = index ? index.get(norm) ?? [] : items.filter((item) => item.id === norm || item.id.startsWith(norm));
-
-    if (hits.length === 0) missing.push(raw);
-    else if (hits.length > 1) ambiguous.push({ prefix: raw, ids: hits.map((h) => h.id) });
-    else if (!seen.has(hits[0].id)) {
-      seen.add(hits[0].id);
-      found.push(hits[0]);
-    }
+    if (!hits?.length) missing.push(raw);
+    else if (hits.length > 1) ambiguous.push({ prefix: raw, ids: hits.map(item => item.id) });
+    else found.set(hits[0].id, hits[0]);
   }
 
-  return { found, missing, ambiguous };
+  return { found: [...found.values()], missing, ambiguous };
 }

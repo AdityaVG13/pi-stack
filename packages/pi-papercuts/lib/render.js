@@ -1,3 +1,4 @@
+import { actionName } from "./vocab.js";
 import { isObject } from "./decode.js";
 import { toolRenderer } from "./rows.js";
 import { displayText, flattenText, clipText } from "./text.js";
@@ -22,19 +23,15 @@ function resolveCall(args, theme) {
 }
 
 function listCall(args, theme) {
-  const filters = [args?.status || "open", args?.severity, args?.tag && `#${args.tag}`].filter(Boolean);
+  const filters = [args?.status || "open", args?.severity, args?.tag && `#${flattenText(args.tag)}`].filter(Boolean);
 
   return `\n  ${theme.fg("dim", filters.map(flattenText).join(" · "))}`;
 }
 
 const CALL_RENDERERS = new Map([["add", addCall], ["resolve", resolveCall], ["list", listCall]]);
 
-function actionName(args) {
-  return args?.action === "log" ? "add" : flattenText(args?.action);
-}
-
 function callText(args, theme, expanded) {
-  const action = actionName(args);
+  const action = flattenText(actionName(args?.action));
   let text = theme.fg("toolTitle", theme.bold("papercuts"));
 
   if (action) text += ` ${theme.fg("muted", action)}`;
@@ -169,7 +166,7 @@ function receiptText(result, theme, expanded, args) {
 
   if (payload.ok === false) return errorResult(payload, theme);
 
-  const render = RESULT_RENDERERS.get(actionName(args)) ?? defaultResult;
+  const render = RESULT_RENDERERS.get(actionName(args?.action)) ?? defaultResult;
 
   return render({ data: payload.data ?? {}, payload, result, expanded, args, theme });
 }

@@ -63,16 +63,7 @@ split valid surrogate pairs.
 
 ## Layout
 
-`index.js` binds the host signature and error boundary. `lib/vocab.js` is the leaf
-vocabulary shared by the wire schema and storage (actions, allowlists, caps, env
-keys); `lib/text.js` is the single terminal-text sanitizer and clipper. `lib/contract.js`
-owns wire schemas/envelopes, `lib/params.js` narrows action-specific arguments,
-`lib/actions.js` implements validated actions, and `lib/render.js` formats calls and
-action-specific receipts. `lib/rows.js` adapts host arguments and owns terminal layout.
-`lib/worker-client.js` manages lazy background execution and graceful shutdown;
-`lib/worker.js` runs the unchanged synchronous actions serially off the UI thread.
-`lib/store.js` remains the sole persistence boundary, including canonical-path locks,
-append durability, tear healing, and archive-before-rewrite pruning.
+The command table in `lib/vocab.js` defines aliases and legal fields for both the parser and the schema receipt. `lib/params.js` returns a checked action or a usage error. `schema` needs no worker or filesystem access. Storage commands run serially in a registration-owned worker with their own directory and environment snapshot. Only `lib/store.js` opens and locks logs.
 
 ## Rendering
 
@@ -89,10 +80,9 @@ new components. Layout never changes the stored record or model output.
 
 ## Storage and execution
 
-Common-width resolve batches build one ordered prefix index per
-call; longer legacy IDs still participate in ambiguity checks. The temporary
-index retains only requested-prefix hits rather than unrelated cuts. Mixed-width
-requests retain prefix scanning.
+Resolve scans the snapshot once per distinct prefix length. Only requested hits
+are retained, in log order. Even a full ID can be an ambiguous prefix of a longer
+legacy ID. List sorting parses each timestamp once and skips sorting for limit 0.
 
 There is no persistent log cache: cooperating writes keep the full snapshot-to-
 append lock, reads still observe current file contents, and acknowledgements still
@@ -137,6 +127,7 @@ From the repo root with Node 22.19+:
 
 ```bash
 npm install --prefix packages/pi-papercuts
+npm run typecheck --prefix packages/pi-papercuts
 npm test --prefix packages/pi-papercuts
 ```
 

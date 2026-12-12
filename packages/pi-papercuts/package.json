@@ -38,6 +38,7 @@
   ],
   "scripts": {
     "test": "node --test tests/*.test.mjs",
+    "typecheck": "tsc -p jsconfig.json",
     "prepublishOnly": "node ../../scripts/preflight.mjs"
   },
   "pi": {
@@ -53,8 +54,7 @@
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
     "@earendil-works/pi-tui": "*",
-    "@oh-my-pi/pi-tui": "*",
-    "typebox": "*"
+    "@oh-my-pi/pi-tui": "*"
   },
   "peerDependenciesMeta": {
     "@earendil-works/pi-coding-agent": {
@@ -65,12 +65,11 @@
     },
     "@oh-my-pi/pi-tui": {
       "optional": true
-    },
-    "typebox": {
-      "optional": true
     }
   },
   "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "~7.0.2",
     "@earendil-works/pi-tui": "^1.9.0",
     "@oh-my-pi/pi-tui": "^19.4.9"
   },

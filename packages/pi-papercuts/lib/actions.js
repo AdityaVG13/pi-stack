@@ -1,70 +1,62 @@
 import * as path from "node:path";
 import * as store from "./store.js";
 import { envelope, errorEnvelope, textResult } from "./contract.js";
-import { SEVERITIES, CONTRACT_VERSION, ERROR_CODES, SCHEMA_TARGETS, ALLOWED_FIELDS, MAX_TEXT_BYTES, MAX_EVIDENCE_FIELD_BYTES } from "./vocab.js";
 import { flattenText, clipText } from "./text.js";
 
-function agentName(params) {
-  if (params.agent) return { name: params.agent, source: "param" };
+/** @param {import("./params.js").StorageRequest} params */
+export function executeStorage(params, cwd, env) {
+  const file = store.resolveLogPath({ file: params.file, cwd, env });
 
-  if (process.env.PAPERCUTS_AGENT) return { name: process.env.PAPERCUTS_AGENT, source: "env" };
-
-  return { name: "pi", source: "default" };
+  switch (params.action) {
+    case "prune": return prune(file);
+    case "doctor": return doctor(file);
+    case "list": return list(params, file);
+    case "resolve": return store.updateEvents(file, events => resolve(params, file, env, events));
+    case "add": return add(params, file, cwd, env);
+  }
 }
 
-/** Actions receive the closed shape from params.js; store owns locking and durability. */
-function doAdd(params, ctx) {
-  const severity = params.severity;
-  const cwd = ctx?.cwd ?? process.cwd();
-  const file = store.resolveLogPath({ file: params.file, cwd });
-  const ts = process.env.PAPERCUTS_NOW || store.now();
-  const { name: agent, source: agentSource } = agentName(params);
+/** @param {Extract<import("./params.js").StorageRequest, {action:"add"}>} params */
+function add(params, file, cwd, env) {
+  const { severity, evidence } = params;
+  const ts = env.PAPERCUTS_NOW || store.now();
+  const agent = params.agent || env.PAPERCUTS_AGENT || "pi";
+  const agentSource = params.agent ? "param" : env.PAPERCUTS_AGENT ? "env" : "default";
   const tags = store.normalizeTags(params.tags);
   const text = store.truncateText(params.text.trim());
+  const repo = path.basename(file) === ".papercuts.jsonl" ? path.dirname(file) : cwd;
+  const id = store.cutId(ts, agent, text, severity, tags);
+  const record = { kind: "cut", id, ts, agent, text, tags, severity, cwd, repo };
 
-  const repo = repoPath(file);
+  if (evidence) record.evidence = evidence;
 
-  // evidence already closed + capped at parse (free-note XOR tool-failure)
-  const record = {
-    kind: "cut",
-    id: store.cutId(ts, agent, text, severity, tags),
-    ts,
-    agent,
-    text,
-    tags,
-    severity,
-    cwd,
-    repo: repo || cwd,
-  };
-
-  if (params.evidence) record.evidence = params.evidence;
-
-  return store.updateEvents(file, (events) => {
-    const duplicate = events.find((item) => item.kind === "cut" && item.id === record.id);
-    const snippet = clipText(record.text, 72);
+  return store.updateEvents(file, events => {
+    const duplicate = events.find(item => item.kind === "cut" && item.id === id);
 
     const human = duplicate
-      ? `papercut already filed · ${record.id} · ${record.severity}`
-      : `filed ${record.id} · ${record.severity} · ${snippet}`;
+      ? `papercut already filed · ${id} · ${severity}`
+      : `filed ${id} · ${severity} · ${clipText(text, 72)}`;
 
-    return {
-      events: duplicate ? [] : [record],
-      result: textResult(envelope({ changed: !duplicate, record: duplicate ?? record }, { file, agent_source: agentSource }), human),
-    };
+    const receipt = envelope({ changed: !duplicate, record: duplicate ?? record }, { file, agent_source: agentSource });
+
+    return { events: duplicate ? [] : [record], result: textResult(receipt, human) };
   });
 }
 
-function doList(params, ctx) {
-  const file = store.resolveLogPath({ file: params.file, cwd: ctx?.cwd ?? process.cwd() });
+/** @param {Extract<import("./params.js").StorageRequest, {action:"list"}>} params */
+function list({ status, tag, agent, severity, limit, format }, file) {
   const { events } = store.readEvents(file);
-  const status = params.status;
-  const items = store.sortItems(store.fold(events).filter((item) => listMatches(item, params)));
-  const total = items.length;
-  const limit = params.limit; // parsed integer >= 0
-  const truncated = total > limit;
-  const shown = items.slice(0, limit);
+  const normalized = tag && store.normalizeTags([tag])[0];
 
-  if (params.format === "md") {
+  const items = store.fold(events).filter(item =>
+    (status === "all" || status === item.status) && (!tag || (normalized && item.tags?.includes(normalized))) &&
+    (!agent || item.agent === agent) && (!severity || item.severity === severity));
+
+  const total = items.length;
+  const truncated = total > limit;
+  const shown = limit ? store.sortItems(items).slice(0, limit) : [];
+
+  if (format === "md") {
     const lines = [`# Papercuts (${status}): ${total} item${total === 1 ? "" : "s"}`, ""];
 
     for (const item of shown) {
@@ -83,16 +75,9 @@ function doList(params, ctx) {
   return textResult(envelope({ items: shown, count: shown.length, total, truncated }, { file }));
 }
 
-function doResolve(params, ctx) {
-  const file = store.resolveLogPath({ file: params.file, cwd: ctx?.cwd ?? process.cwd() });
-
-  return store.updateEvents(file, (events) => resolveSnapshot(params, file, events));
-}
-
-function resolveSnapshot(params, file, events) {
-  const prefixes = params.ids; // parsed non-empty string[]
-  const items = store.fold(events);
-  const { found, missing, ambiguous } = store.matchIds(items, prefixes);
+/** @param {Extract<import("./params.js").StorageRequest, {action:"resolve"}>} params */
+function resolve(params, file, env, events) {
+  const { found, missing, ambiguous } = store.matchIds(store.fold(events), params.ids);
 
   if (ambiguous.length) {
     const detail = ambiguous.map((a) => `${a.prefix}→${a.ids.join("|")}`).join("; ");
@@ -104,25 +89,22 @@ function resolveSnapshot(params, file, events) {
     return { events: [], result: textResult(errorEnvelope("not_found", `No papercut matching: ${missing.join(", ")}`, "Run papercuts({action:'list', status:'all'}) to see ids.")) };
   }
 
-  const ts = process.env.PAPERCUTS_NOW || store.now();
-  const { name: agent } = agentName(params);
-  const note = params.note ?? null;
-  const already = found.filter((item) => item.status === "resolved");
-  const toResolve = found.filter((item) => item.status === "open");
-  const events_out = toResolve.map((item) => ({ kind: "resolve", id: item.id, ts, agent, note }));
+  const ts = env.PAPERCUTS_NOW || store.now();
+  const agent = params.agent || env.PAPERCUTS_AGENT || "pi";
+  const alreadyResolved = [], resolved = [];
 
+  for (const item of found) (item.status === "open" ? resolved : alreadyResolved).push(item.id);
   const meta = { file };
 
-  if (already.length) meta.warnings = [`already resolved: ${already.length} (${already.map((i) => i.id).join(", ")})`];
+  if (alreadyResolved.length) meta.warnings = [`already resolved: ${alreadyResolved.length} (${alreadyResolved.join(", ")})`];
 
-  return { events: events_out, result: textResult(envelope({ changed: events_out.length > 0, resolved: toResolve.map((i) => i.id), alreadyResolved: already.map((i) => i.id) }, meta)) };
+  return {
+    events: resolved.map(id => ({ kind: "resolve", id, ts, agent, note: params.note })),
+    result: textResult(envelope({ changed: resolved.length > 0, resolved, alreadyResolved }, meta)),
+  };
 }
 
-// Compaction: resolved cut+resolve events move to <log>.archive.jsonl; the
-// main log keeps only open cuts so the working list never bloats. History is
-// preserved append-only in the archive.
-function doPrune(params, ctx) {
-  const file = store.resolveLogPath({ file: params.file, cwd: ctx?.cwd ?? process.cwd() });
+function prune(file) {
   const receipt = store.prune(file);
 
   const line = receipt.archivedEvents > 0
@@ -134,8 +116,7 @@ function doPrune(params, ctx) {
   return textResult(envelope(receipt, { file }), line);
 }
 
-function doDoctor(params, ctx) {
-  const file = store.resolveLogPath({ file: params.file, cwd: ctx?.cwd ?? process.cwd() });
+function doctor(file) {
   const { events, tornLines } = store.readEvents(file);
   const items = store.fold(events);
   const resolves = events.filter((e) => e.kind === "resolve").length;
@@ -146,68 +127,4 @@ function doDoctor(params, ctx) {
   const healthy = tornLines === 0;
 
   return textResult(envelope({ healthy, findings, checked_lines: events.length, cuts: items.length, resolves, open: openCount }, { file }));
-}
-
-/** Per-action wire shape. `fields` is derived from the parser's allowlist below. */
-const SCHEMA_COMMANDS = {
-  add: { alias: ["log"], required: ["text"], evidence: "free-note evidence XOR cmd/exit/stderr", appends: true, read_only: false },
-  list: { required: [], read_only: true },
-  resolve: { required: ["ids"], appends: true, read_only: false },
-  doctor: { required: [], read_only: true },
-  prune: { archives: true, read_only: false },
-  schema: { required: [], read_only: true, targets: SCHEMA_TARGETS },
-};
-
-function doSchema(params) {
-  const records = {
-    cut: { kind: "cut", id: "pc_<12 lowercase hex>", ts: "RFC3339 UTC milliseconds", agent: "string", text: `string <= ${MAX_TEXT_BYTES} bytes`, tags: ["string"], severity: SEVERITIES.join("|"), cwd: "absolute path", repo: "absolute path|null", evidence: `optional free-note {note} XOR tool-failure {cmd?,exit?,stderr?}; fields capped to ${MAX_EVIDENCE_FIELD_BYTES} bytes at parse; never env dumps` },
-    resolve: { kind: "resolve", id: "pc_<12 lowercase hex> (the cut id)", ts: "RFC3339 UTC milliseconds", agent: "string", note: "string|null" },
-    list_item: { cut: "all cut fields", status: "open|resolved", resolution: "{ts,agent,note}|omitted" },
-  };
-
-  const commands = Object.fromEntries(Object.entries(SCHEMA_COMMANDS).map(([action, spec]) => [
-    action,
-    { ...spec, fields: [...ALLOWED_FIELDS[action]].filter((field) => field !== "action") },
-  ]));
-
-  const errors = {
-    error_envelope: { ok: false, error: { code: ERROR_CODES.join("|"), message: "string", retryable: false, suggested_fix: "optional string" }, meta: { contract: CONTRACT_VERSION } },
-    codes: ERROR_CODES,
-  };
-
-  if (params.target === "record") return textResult(envelope({ contract: CONTRACT_VERSION, records }));
-
-  if (params.target === "error") return textResult(envelope({ contract: CONTRACT_VERSION, errors }));
-
-  return textResult(envelope({
-    contract: CONTRACT_VERSION,
-    commands,
-    env: { PAPERCUTS_FILE: "log-file override", PAPERCUTS_AGENT: "agent-name fallback", PAPERCUTS_NOW: "clock override" },
-    records,
-    id: { prefix: "pc_", hex_digits: 12, hash: "SHA-256 first 6 bytes", encoding: "JSON array tuple; lone surrogates escaped", fields_in_order: ["ts", "agent", "text", "severity", "sorted tags array"] },
-    discovery: ["file", "PAPERCUTS_FILE", "nearest .git then <root>/.papercuts.jsonl", "$HOME/.papercuts/log.jsonl"],
-    errors,
-    storage: { format: "JSONL", note: "add/resolve append; prune archives resolved events then rewrites the working log under shared writer locks" },
-  }));
-}
-
-
-export const ACTIONS = { add: doAdd, list: doList, resolve: doResolve, prune: doPrune, doctor: doDoctor, schema: doSchema };
-
-function repoPath(file) {
-  return path.basename(file) === ".papercuts.jsonl" ? path.dirname(file) : null;
-}
-
-function listMatches(item, params) {
-  if (params.status !== "all" && item.status !== params.status) return false;
-
-  if (params.tag) {
-    const tag = store.normalizeTags([params.tag])[0];
-
-    if (!tag || !(item.tags ?? []).includes(tag)) return false;
-  }
-
-  if (params.agent && item.agent !== params.agent) return false;
-
-  return !params.severity || item.severity === params.severity;
 }

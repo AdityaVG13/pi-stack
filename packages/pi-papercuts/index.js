@@ -1,8 +1,6 @@
 import { isObject } from "./lib/decode.js";
-import { PapercutsParams, textResult, errorEnvelope } from "./lib/contract.js";
-import { CONTRACT_VERSION } from "./lib/vocab.js";
+import { PapercutsParams, outputSchema, textResult, errorEnvelope, describeSchema } from "./lib/contract.js";
 import { parsePapercutsParams } from "./lib/params.js";
-import { ACTIONS } from "./lib/actions.js";
 import { createActionExecutor } from "./lib/worker-client.js";
 import { papercutsRenderer } from "./lib/render.js";
 
@@ -12,19 +10,13 @@ export { parsePapercutsParams } from "./lib/params.js";
 
 function executionError(error) {
   const message = error instanceof Error ? error.message : String(error);
-  const code = errorCode(error);
+  const code = ["usage", "busy"].includes(error?.code) ? error.code : "internal";
 
   const fix = code === "busy"
     ? "Retry after the writer finishes. If a lock remains after a crash, inspect its PID and remove it only after confirming no writer is running."
     : "Run papercuts({action:'doctor'}) or check file/PAPERCUTS_FILE is a normal writable file path.";
 
   return textResult(errorEnvelope(code, message, fix));
-}
-
-function errorCode(error) {
-  if (!(error instanceof Error || isObject(error)) || !("code" in error)) return "internal";
-
-  return error.code === "usage" || error.code === "busy" ? error.code : "internal";
 }
 
 async function execute(executor, _id, params, _signal, onUpdate, ctx) {
@@ -36,7 +28,7 @@ async function execute(executor, _id, params, _signal, onUpdate, ctx) {
 
     if (!parsed.ok) return textResult(parsed);
 
-    if (parsed.value.action === "schema") return ACTIONS.schema(parsed.value);
+    if (parsed.value.action === "schema") return describeSchema(parsed.value);
 
     return await executor.run(parsed.value, context?.cwd ?? process.cwd(), _signal);
   } catch (error) {
@@ -66,27 +58,7 @@ export default function registerPapercuts(pi) {
     ],
     parameters: PapercutsParams,
     annotations: { openWorldHint: false },
-    outputSchema: {
-      type: "object",
-      properties: {
-        ok: { type: "boolean" },
-        data: {},
-        error: {
-          type: "object",
-          properties: {
-            code: { type: "string" }, message: { type: "string" },
-            retryable: { type: "boolean" }, suggested_fix: { type: "string" },
-          },
-          required: ["code", "message", "retryable", "suggested_fix"],
-        },
-        meta: { type: "object", properties: { contract: { const: CONTRACT_VERSION } }, required: ["contract"] },
-      },
-      required: ["ok", "meta"],
-      anyOf: [
-        { properties: { ok: { const: true } }, required: ["data"] },
-        { properties: { ok: { const: false } }, required: ["error"] },
-      ],
-    },
+    outputSchema,
     ...papercutsRenderer,
     execute: execute.bind(null, executor),
   });

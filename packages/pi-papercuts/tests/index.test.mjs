@@ -207,7 +207,7 @@ test("schema unknown target returns usage (not silent all)", async () => {
 });
 
 test("parsePapercutsParams rejects non-object params instead of coercing them", () => {
-  for (const params of [[], ["add"], null, undefined, "add", 7]) {
+  for (const params of [[], ["add"], null, undefined, "add", 7, 1, true, ["action", "add"]]) {
     const r = parsePapercutsParams(params);
 
     assert.equal(r.ok, false);
@@ -353,12 +353,13 @@ test("execute files free-note evidence without cmd/exit/stderr mix", async () =>
 });
 
 
-test("parsePapercutsParams refuses non-object wire bags", () => {
-  for (const bad of [null, undefined, "add", 1, true, ["action", "add"]]) {
-    const r = parsePapercutsParams(bad);
-    assert.equal(r.ok, false, `expected reject for ${JSON.stringify(bad)}`);
-    assert.equal(r.error.code, "usage");
-  }
+test("malformed action values are usage errors, even with shadowed coercion methods", async () => {
+  const input = JSON.parse('{"action":{"toString":null}}');
+  const tool = captureTool();
+  const result = await tool.execute("malformed", input);
+  assert.equal(result.details.error.code, "usage");
+  assert.match(rendered(tool.renderCall(input, plainTheme, {})), /papercuts/);
+  assert.equal(parsePapercutsParams(input).error.code, "usage");
 });
 
 test("joint-legal closed enums + limit 0 accepted at parse", () => {
@@ -933,8 +934,8 @@ test("worker failures never fabricate receipts or automatically replay a write",
   assert.equal(fs.existsSync(file), false);
   fs.writeFileSync(fixture, `
     import {parentPort} from 'node:worker_threads';
-    import {ACTIONS} from ${JSON.stringify(new URL("../lib/actions.js", import.meta.url).href)};
-    parentPort.on('message', ({params,cwd}) => { ACTIONS[params.action](params,{cwd}); process.exit(9); });
+    import {executeStorage} from ${JSON.stringify(new URL("../lib/actions.js", import.meta.url).href)};
+    parentPort.on('message', ({params,cwd,env}) => { executeStorage(params,cwd,env); process.exit(9); });
   `);
   await assert.rejects(executor.run(parsePapercutsParams({ action: "add", text: "written but no receipt", file }).value, repo), /before returning a receipt/);
   await executor.close();
@@ -1034,9 +1035,10 @@ test("call renderer fallback cannot swallow the Papercuts error result", () => {
     const context = { state: {}, expanded: false, args: { action: "add", text: "partial arguments" }, isError: true };
 
     if (warmed) tool.renderCall(context.args, { expanded: context.expanded }, theme);
-    // A JSON-valid partial argument can fail display coercion before validation.
     context.args.severity = { toString: 0 };
-    assert.throws(() => tool.renderCall(context.args, { expanded: context.expanded }, theme));
+    assert.match(rendered(tool.renderCall(context.args, theme, context)), /partial arguments/);
+    const broken = { ...theme, bold() { throw new Error("call styling failed"); } };
+    assert.throws(() => tool.renderCall(context.args, { expanded: false }, broken), /call styling failed/);
     const failure = { content: [], details: { ok: false, error: { message: "severity must be minor|major|blocker" } } };
     const shown = tool.renderResult(failure, { expanded: false }, theme, context.args);
     assert.match(rendered(shown), /severity must be minor/);

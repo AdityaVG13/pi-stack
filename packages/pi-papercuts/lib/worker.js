@@ -1,23 +1,17 @@
 import { parentPort } from "node:worker_threads";
-import { ACTIONS } from "./actions.js";
-import { ENV_KEYS } from "./vocab.js";
+import { executeStorage } from "./actions.js";
 
-parentPort.on("message", ({ id, params, cwd, env, stop }) => {
-  if (stop) {
-    parentPort.close();
+if (!parentPort) throw new Error("Papercuts storage requires a worker port");
 
-    return;
-  }
+const port = parentPort;
 
-  // Each request observes the caller's overrides, not the worker startup snapshot.
-  // Actions are synchronous here: no request can interleave while a lock is held.
-  for (const key of ENV_KEYS) {
-    if (env[key] === undefined) delete process.env[key];
-    else process.env[key] = env[key];
-  }
+port.on("message", ({ id, params, cwd, env, stop }) => {
+  if (stop) return port.close();
 
-  try { parentPort.postMessage({ id, result: ACTIONS[params.action](params, { cwd }) }); }
+  try { port.postMessage({ id, result: executeStorage(params, cwd, env) }); }
   catch (error) {
-    parentPort.postMessage({ id, error: { message: error instanceof Error ? error.message : String(error), code: error?.code } });
+    const message = error instanceof Error ? error.message : String(error);
+    const code = error instanceof Error && "code" in error ? error.code : undefined;
+    port.postMessage({ id, error: { message, code } });
   }
 });
