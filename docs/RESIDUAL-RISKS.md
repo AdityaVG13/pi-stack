@@ -3,17 +3,17 @@
 Honest limits of the published pi-stack packages. Not a security audit of Pi.
 Extensions run with full agent privileges.
 
-Current versions this file was written against:
+The source manifest and the published npm release can differ. Check the one you installed.
 
 | Package | Version | Job |
 |---------|---------|-----|
-| [pi-papercuts](../packages/pi-papercuts) | 0.4.2 | Agent-filed friction log |
-| [pi-deferred-context-engine](../packages/pi-deferred-context-engine) | 0.5.3 | Defer tools/skills; promote for one run |
-| [pi-supernova](../packages/pi-supernova) | 0.11.2 | One CodeMode tool: `read` / `edit` / `write` / `bash` |
-| [pi-rotator](../packages/pi-rotator) | 0.5.3 | Standalone account management and rotation, including Cursor |
-| [pi-cliffcompaction](../packages/pi-cliffcompaction) | 0.2.0 | Mechanical autocompaction (no LLM summary) |
-| [pi-model-sync](../packages/pi-model-sync) | 0.1.1 | `/model-sync` live provider catalogs into `models.json` |
-| [pi-lakers-theme](../packages/pi-lakers-theme) | 0.2.0 | Pi theme |
+| [pi-papercuts](../packages/pi-papercuts) | [source](../packages/pi-papercuts/package.json) · [npm](https://www.npmjs.com/package/pi-papercuts) | Agent-filed friction log |
+| [pi-deferred-context-engine](../packages/pi-deferred-context-engine) | [source](../packages/pi-deferred-context-engine/package.json) · [npm](https://www.npmjs.com/package/pi-deferred-context-engine) | Defer tools/skills; promote for one run |
+| [pi-supernova](../packages/pi-supernova) | [source](../packages/pi-supernova/package.json) · [npm](https://www.npmjs.com/package/pi-supernova) | One CodeMode tool: `read` / `edit` / `write` / `bash` |
+| [pi-rotator](../packages/pi-rotator) | [source](../packages/pi-rotator/package.json) · [npm](https://www.npmjs.com/package/pi-rotator) | Standalone account management and rotation, including Cursor |
+| [pi-cliffcompaction](../packages/pi-cliffcompaction) | [source](../packages/pi-cliffcompaction/package.json) · [npm](https://www.npmjs.com/package/pi-cliffcompaction) | Mechanical autocompaction (no LLM summary) |
+| [pi-model-sync](../packages/pi-model-sync) | [source](../packages/pi-model-sync/package.json) · [npm](https://www.npmjs.com/package/pi-model-sync) | `/model-sync` live provider catalogs into `models.json` |
+| [pi-lakers-theme](../packages/pi-lakers-theme) | [source](../packages/pi-lakers-theme/package.json) · [npm](https://www.npmjs.com/package/pi-lakers-theme) | Pi theme |
 
 `pi-indexer` and `pi-agent-cache` stay in the tree and are not published. Do not treat them as npm install surfaces.
 
@@ -150,17 +150,7 @@ Theme only. Pi, not OMP. No tools, no session behavior.
 
 ## Verification
 
-Package suites only (this repo does not use root `npm test` as a routine gate):
-
-```bash
-cd packages/pi-papercuts && npm test
-cd packages/pi-deferred-context-engine && npm install && npm test
-cd packages/pi-supernova && npm test
-cd packages/pi-rotator && npm test
-cd packages/pi-lakers-theme && npm test
-cd packages/pi-cliffcompaction && npm test
-cd packages/pi-model-sync && npm test
-```
+Use the [package test commands](../README.md#develop) for the package you changed. Root `npm test` is not a routine gate.
 
 Release: `node scripts/release-check.mjs` (when cutting a release).
 

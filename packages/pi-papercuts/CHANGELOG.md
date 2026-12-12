@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.4
+
+### Fixed
+
+- Restore custom calls and action-specific receipts on Pi, including list filters and schema targets, while preserving OMP expansion ([#5](https://github.com/AdityaVG13/pi-stack/issues/5)).
+- Support invalidation on session resume. Clip compact rows and wrap expanded text to the host's terminal width, including styled and wide characters.
+
+## 0.4.3
+
+### Changed
+
+- Tool rows are `{ render(width) }` row objects instead of pi-tui `Text`/`Box` components
+  and the self-rendered shell: the host repaints them, paints the tool box and its phase
+  background, and owns expansion, so the per-row frame cache and `renderShell` are gone.
+- The optional peer is `@oh-my-pi/pi-tui`, not the removed `@earendil-works/pi-tui` scope.
+
 ## 0.4.2
 
 ### Changed

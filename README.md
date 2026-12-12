@@ -89,16 +89,16 @@ omp install git:github.com/AdityaVG13/pi-stack
 
 ## Develop
 
+Run the suite for the package you changed from the repo root. The Papercuts and DCE renderer tests use Pi's TUI (Node 22.19+).
+
 ```bash
-cd packages/pi-papercuts && npm test
-cd packages/pi-deferred-context-engine && npm install && npm test
-cd packages/pi-supernova && npm test
-cd packages/pi-cliffcompaction && npm test
-cd packages/pi-rotator && npm test
-cd packages/pi-model-sync && npm test
-cd packages/pi-lakers-theme && npm test
-# papercuts, DCE, and supernova from repo root:
-npm test
+npm install --prefix packages/pi-papercuts && npm test --prefix packages/pi-papercuts
+npm install --prefix packages/pi-deferred-context-engine && npm test --prefix packages/pi-deferred-context-engine
+npm test --prefix packages/pi-supernova
+npm test --prefix packages/pi-cliffcompaction
+npm test --prefix packages/pi-rotator
+npm test --prefix packages/pi-model-sync
+npm test --prefix packages/pi-lakers-theme
 ```
 
 Opt-in Supernova stress checks (no provider calls; temporary fixtures are retained):

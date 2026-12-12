@@ -67,8 +67,8 @@ split valid surrogate pairs.
 vocabulary shared by the wire schema and storage (actions, allowlists, caps, env
 keys); `lib/text.js` is the single terminal-text sanitizer and clipper. `lib/contract.js`
 owns wire schemas/envelopes, `lib/params.js` narrows action-specific arguments,
-`lib/actions.js` implements validated actions, and `lib/render.js` owns
-compact/expanded TUI output.
+`lib/actions.js` implements validated actions, and `lib/render.js` formats calls and
+action-specific receipts. `lib/rows.js` adapts host arguments and owns terminal layout.
 `lib/worker-client.js` manages lazy background execution and graceful shutdown;
 `lib/worker.js` runs the unchanged synchronous actions serially off the UI thread.
 `lib/store.js` remains the sole persistence boundary, including canonical-path locks,
@@ -76,16 +76,20 @@ append durability, tear healing, and archive-before-rewrite pruning.
 
 ## Rendering
 
-Renderers reuse their own previous `Text` component when freshly formatted text
-is unchanged, preserving Pi's width/layout cache without caching theme colors.
-Pi's self-rendering API also preserves the surrounding `Box` cache: padding,
-pending/success/error backgrounds and click expansion match the default shell.
-Each transcript row retains at most two frames, one per expansion state, so
-collapsing and reopening a result preserves both layouts. If the call renderer
-fails, its detached frame cannot swallow the host-visible error result. Failed
-result rendering clears the old receipt before the host shows its fallback.
-Changed arguments, nested result values, expansion, theme invalidation and resize
-remain visible. Common-width resolve batches build one ordered prefix index per
+Pi passes the theme before the call context and puts result arguments in
+`context.args`. OMP passes options before the theme and supplies the arguments
+directly. Both show the same action, list filters and schema target. The host
+owns the tool box, background and expansion controls.
+
+Each call or result provides `render(width)` and `invalidate()`. Compact lines are
+clipped to the available terminal columns. Expanded text wraps using the host's
+own ANSI and Unicode width rules. Each component retains only its last layout;
+resizing or invalidating discards it. New arguments, results or themes create
+new components. Layout never changes the stored record or model output.
+
+## Storage and execution
+
+Common-width resolve batches build one ordered prefix index per
 call; longer legacy IDs still participate in ambiguity checks. The temporary
 index retains only requested-prefix hits rather than unrelated cuts. Mixed-width
 requests retain prefix scanning.
@@ -129,11 +133,16 @@ With [pi-deferred-context-engine](https://www.npmjs.com/package/pi-deferred-cont
 
 ## Tests
 
+From the repo root with Node 22.19+:
+
 ```bash
+npm install --prefix packages/pi-papercuts
 npm test --prefix packages/pi-papercuts
 ```
 
-Hermetic Node 22 tests under `tests/`. Local bench `tests/performance.mjs` is not shipped.
+The Node tests use Pi’s TUI to measure styled rows and cover both host call
+orders, result dispatch, invalidation and resizing. The local benchmark
+`tests/performance.mjs` is not shipped.
 
 ## No-claim boundaries
 
