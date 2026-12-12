@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.6.2
+
+### Fixed
+
+- Restore custom calls for all four tools on Pi and preserve expanded calls on OMP ([#5](https://github.com/AdityaVG13/pi-stack/issues/5)).
+- Support invalidation on session resume. Clip compact rows and wrap expanded results to the host's terminal width without changing model output.
+
+## 0.6.1
+
+### Added
+
+- `/deferred` tab-completes subcommands, then blocked tool names and `--persist`
+  for `unblock`.
+
+### Changed
+
+- Tool rows are `{ render(width) }` row objects instead of pi-tui `Text`/`Box` components:
+  the host repaints each row on every draw and cuts over-wide rows, so the per-row frame
+  cache is gone.
+- The optional peer is `@oh-my-pi/pi-tui`, not the removed `@earendil-works/pi-tui` scope.
+- Subscribes to OMP's `context` event alongside Pi's `context_with_system`, so request
+  projection runs on both hosts.
+- OMP: before_agent_start no longer rewrites the active tool set. OMP rebuilds the base
+  prompt between attempts and rolls the set back, which tripped the host's
+  repeated-policy guard; the `context` event repairs activation per provider call.
+- OMP presents the active tools in its own order; the transition observer now compares
+  the set instead of the sequence, so a presentation reorder no longer reports
+  `Host did not apply the requested active-tool state`.
+
 ## 0.5.3
 
 ### Changed

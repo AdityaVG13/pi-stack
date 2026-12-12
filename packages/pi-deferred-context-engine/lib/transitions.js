@@ -32,7 +32,11 @@ export function createToolTransitions(pi, normalizeActiveNames) {
     const observe = () => {
       const actual = activeNames();
 
-      if (!lastSetError && (actual.length !== normalized.length || actual.some((name, index) => name !== normalized[index]))) {
+      // Hosts own presentation order (OMP reorders); compare the set, not the sequence.
+      const requested = new Set(normalized);
+      const sameSet = actual.length === requested.size && actual.every(name => requested.has(name));
+
+      if (!lastSetError && !sameSet) {
         lastSetError = "Host did not apply the requested active-tool state";
       }
 
@@ -41,6 +45,10 @@ export function createToolTransitions(pi, normalizeActiveNames) {
 
     // Sequence compare, not set compare: priority ordering is part of the
     // contract, so an order-only difference still re-applies the active set.
+    // This differs from observe() on purpose: observe() asks "did the host
+    // apply the set" (hosts own presentation order, OMP reorders), while
+    // this asks "should we write" (a priority-order change must propagate,
+    // and Pi preserves order so a matching sequence means no write).
     const identical =
       current.length === normalized.length &&
       current.every((name, index) => name === normalized[index]);

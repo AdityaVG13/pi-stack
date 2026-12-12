@@ -1,6 +1,6 @@
 {
   "name": "pi-deferred-context-engine",
-  "version": "0.5.3",
+  "version": "0.6.2",
   "description": "Run-scoped deferred tools, skills, blocked deny-list, and duplicate prompt context for Pi/OMP.",
   "type": "module",
   "author": "AdityaVG13",
@@ -25,6 +25,12 @@
   },
   "main": "./index.js",
   "exports": "./index.js",
+  "imports": {
+    "#terminal": {
+      "bun": "./lib/omp-terminal.js",
+      "default": "./lib/pi-terminal.js"
+    }
+  },
   "files": [
     "index.js",
     "lib/",
@@ -50,6 +56,7 @@
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
     "@earendil-works/pi-tui": "*",
+    "@oh-my-pi/pi-tui": "*",
     "typebox": "*"
   },
   "peerDependenciesMeta": {
@@ -58,10 +65,14 @@
     },
     "@earendil-works/pi-tui": {
       "optional": true
+    },
+    "@oh-my-pi/pi-tui": {
+      "optional": true
     }
   },
   "devDependencies": {
-    "@earendil-works/pi-tui": "^1.0.0",
+    "@earendil-works/pi-tui": "^1.9.0",
+    "@oh-my-pi/pi-tui": "^19.4.9",
     "typebox": "^1.0.0"
   },
   "publishConfig": {

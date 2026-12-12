@@ -68,6 +68,9 @@ DCE makes all visible skills active. Hidden skills are never marked active.
 /deferred status | audit | apply | reload | config | blocked | unblock <tool>… [--persist]
 ```
 
+Hosts that expose argument completions tab-complete the subcommand, then blocked
+tool names and `--persist` after `unblock`.
+
 ---
 
 ## Pi 0.99 exposure
@@ -106,18 +109,19 @@ boundaries. Choose one promotion policy before enabling overlapping discovery.
 
 ## TUI rendering
 
-Tool rows use Pi's `Text` and `Box` components, with a ten-line compact result
-and full text on expansion. Each row retains at most two frames (compact and
-expanded); unchanged text retains width/layout caches across updates and toggles.
-Current arguments, result text, theme and pending/error state are always observed.
-Display-only control stripping leaves model-facing content and details unchanged.
-Argument and tool/skill-description previews never introduce lone surrogates. Pi owns keyboard/click expansion and terminal
-painting; no separate renderer or timer is started.
+All four tools use the same row component on Pi and OMP. Each call or result
+provides `render(width)` and `invalidate()`. The compact view clips lines to the
+available columns and shows up to ten result lines plus a count of any hidden
+lines. Expansion wraps the full text using the host's ANSI and Unicode width rules.
+
+Each component keeps only its last layout. A resize or invalidation discards it;
+new arguments, results or themes create new components. Control stripping and
+clipping affect the display only. The host owns expansion controls and painting.
 
 Startup block warnings use the session UI context and stay silent when DCE is disabled. Validation failures carry
 `isError`, and `/deferred` notices report failed host activation/deactivation
 rather than claiming it succeeded. A renderer fallback still exposes the result;
-a failed result render clears stale output and leaves the row recoverable.
+a failed result render is reported by the host, which keeps showing its own fallback.
 The first layout of a very large result, resizing, or rewriting regular-terminal
 scrollback can still be expensive; cached paints are not a universal 60 FPS claim.
 
@@ -279,13 +283,26 @@ string length or provider tokens. See `config.example.json` and `tests/compact.t
 
 `index.js` wires host lifecycle hooks. `lib/tools.js` registers model-facing tools;
 `lib/commands.js` handles human commands; `lib/params.js` validates their inputs.
-`lib/render.js` owns compact/expanded tool frames without changing model text.
+`lib/render.js` formats calls and results. `lib/rows.js` adapts host arguments and
+uses the host TUI for layout without changing model text.
 `lib/engine.js` owns pin/guard/block/promotion state, while `lib/transitions.js` owns
 synchronous/asynchronous host writes and their confirmation. `lib/compact.js`
 owns reversible schema edits. `lib/config.js` merges policy; `lib/config-parse.js`,
 `lib/config-paths.js`, and `lib/config-store.js` isolate parsing, path precedence,
 and atomic persistence. `lib/context.js` owns prompt factoring; `lib/routing.js`
 projects instructions and declarations without mutating stored history.
+
+## Tests
+
+From the repo root with Node 22.19+:
+
+```bash
+npm install --prefix packages/pi-deferred-context-engine
+npm test --prefix packages/pi-deferred-context-engine
+```
+
+The renderer tests in `tests/index.test.mjs` exercise both call orders, expansion,
+invalidation and resizing, measuring styled rows with Pi's TUI.
 
 ## No-claim boundaries
 

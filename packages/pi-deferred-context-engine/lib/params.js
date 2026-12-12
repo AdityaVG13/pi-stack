@@ -9,7 +9,17 @@ export const SEARCH_LIMIT_HARD_CAP = 20;
 
 export const LIST_CAPABILITY_STATES = ["active", "deferred", "registered", "blocked", "hidden", "all"];
 
-const commands = new Set(["status", "audit", "apply", "reload", "config", "blocked", "unblock"]);
+export const DEFERRED_SUBCOMMANDS = ["status", "audit", "apply", "reload", "config", "blocked", "unblock"];
+
+/** The only flag `unblock` accepts; owned here so parsing and completion agree. */
+export const UNBLOCK_PERSIST_FLAG = "--persist";
+
+/** A token is a flag when it starts with `-`, including the persist flag. */
+export function isUnblockFlag(token) {
+  return token.startsWith("-");
+}
+
+const commands = new Set(DEFERRED_SUBCOMMANDS);
 
 const usage = "usage: /deferred status | audit | apply | reload | config | blocked | unblock <tool>… [--persist]";
 
@@ -49,8 +59,8 @@ function parseUnblock(tokens) {
   let persist = false;
 
   for (const token of tokens) {
-    if (token === "--persist") persist = true;
-    else if (token.startsWith("-")) return { ok: false, error: usage };
+    if (token === UNBLOCK_PERSIST_FLAG) persist = true;
+    else if (isUnblockFlag(token)) return { ok: false, error: usage };
     else names.push(token);
   }
 
