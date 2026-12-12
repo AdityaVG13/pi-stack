@@ -1,248 +1,82 @@
 import { uniqueNames, settleTransition } from "./decode.js";
-import { isBlocked, shouldDefer, SPINE_NAMES } from "./config.js";
+import { compileToolPolicy, SPINE_NAMES } from "./config.js";
 import { createSchemaCompactor } from "./compact.js";
 import { createToolTransitions } from "./transitions.js";
-import { filterRows, formatCatalog } from "./catalog.js";
+import { catalogState, filterRows, formatCatalog } from "./catalog.js";
 
-/**
- * Configured routing order: named tools come first; unlisted tools retain
- * registration order. The extension also states precedence in the prompt and
- * repairs request declarations; order alone is not an instruction override.
- */
 export function orderByPriority(names, priority) {
-  if (!Array.isArray(priority) || priority.length === 0) return names;
+  if (!Array.isArray(priority) || !priority.length) return names;
   const remaining = new Set(names);
-  const ordered = [];
+  const first = priority.filter(name => remaining.delete(name));
 
-  for (const name of priority) {
-    // Set.delete makes duplicate priority entries free and prevents duplicate
-    // active tools without another normalization pass.
-    if (remaining.delete(name)) ordered.push(name);
-  }
-
-  if (ordered.length === 0) return names;
-
-  for (const name of names) {
-    if (remaining.has(name)) ordered.push(name);
-  }
-
-  return ordered;
+  return first.length ? first.concat(names.filter(name => remaining.has(name))) : names;
 }
 
+const sorted = names => [...names].sort();
+
+/**
+ * @typedef {{kind:"promote", names:string[]} | {kind:"demote", names:string[]}} Activation
+ * @typedef {{filter?:string, state?:string, kind?:string}} CatalogFilter
+ */
 export function createDeferredController(pi, initialConfig) {
   let config = initialConfig;
   const deferred = new Set();
-  const manuallyDeferred = new Set();
+  const manual = new Set();
   const promoted = new Set();
-  /** Human break-glass: names exempt from isBlocked until reload clears the set. */
   const sessionUnblocked = new Set();
-  const schemaCompactor = createSchemaCompactor(() => allTools(), SPINE_NAMES);
-  const applyCompaction = () => schemaCompactor.apply(config, promoted);
-  const compactionStats = () => schemaCompactor.stats();
-  /** Rebuilt on config change; policy checks run per declaration. */
-  let pinCache = null;
-  let guardCache = null;
+  const tools = () => pi.getAllTools();
+  const compactor = createSchemaCompactor(tools, SPINE_NAMES);
+  const applyCompaction = () => compactor.apply(config, promoted);
+  const rules = () => compileToolPolicy(config, sessionUnblocked);
+  const transitions = createToolTransitions(pi, next => orderByPriority(uniqueNames(next), config.enabled && config.toolPriority));
 
-  function nameIsBlocked(name) {
-    return isBlocked(name, config, { sessionUnblocked });
-  }
+  // A registry snapshot lasts for one operation. The host can change exposure
+  // and membership between calls without notifying the extension.
+  function registry() {
+    const entries = tools();
+    const names = new Set(), hidden = new Set();
 
-  function blockedNameSet(registeredNames) {
-    const names = registeredNames ?? allNames();
+    for (const tool of entries) {
+      names.add(tool.name);
 
-    return new Set(names.filter((name) => nameIsBlocked(name)));
-  }
-
-  const allTools = () => pi.getAllTools();
-  const allNames = () => allTools().map((tool) => tool.name);
-  const activeNames = () => pi.getActiveTools();
-
-  /** Tools forced into the active set on synchronize (pin). */
-  function pinNames() {
-    return pinCache ??= new Set([
-      ...SPINE_NAMES,
-      ...(config.alwaysActive || []),
-    ]);
-  }
-
-  /** Tools that cannot be demoted and are never auto-deferred (demote-guard). */
-  function demoteGuardNames() {
-    return guardCache ??= new Set([
-      ...SPINE_NAMES,
-      ...(config.neverDefer || []),
-    ]);
-  }
-
-  const transitions = createToolTransitions(pi, normalizeActiveNames);
-
-  function normalizeActiveNames(next) {
-    const names = uniqueNames(next);
-
-    // Disabled means no DCE policy, including no priority-induced reordering.
-    return config.enabled ? orderByPriority(names, config.toolPriority) : names;
-  }
-
-  /** Pins cannot be satisfied by absent or host-hidden registrations. */
-  function missingPinNames(registered) {
-    const known = new Set(registered ?? allNames());
-    const hidden = new Set(allTools().filter(tool => tool.exposure === "hidden").map(tool => tool.name));
-
-    return [...pinNames()].filter((name) => !known.has(name) || hidden.has(name)).sort();
-  }
-
-  function reconcileSets(actual, registered, blocked) {
-    for (const name of deferred) {
-      if (actual.has(name) || blocked.has(name) || !registered.has(name)) deferred.delete(name);
+      if (tool.exposure === "hidden") hidden.add(tool.name);
     }
 
-    for (const name of promoted) {
-      if (!actual.has(name) || blocked.has(name) || !registered.has(name)) promoted.delete(name);
-    }
-
-    // Manual demote is rebuilt into `deferred` each sync. Drop ghosts so a
-    // later registration of the same name is not auto-deferred.
-    for (const name of manuallyDeferred) {
-      if (blocked.has(name) || !registered.has(name)) manuallyDeferred.delete(name);
-    }
+    return { entries, names, hidden, policy: rules() };
   }
 
-  function result(active, { deferred: deferredList = [], blocked = [], missingPins = [] } = {}) {
-    const out = { active, deferred: deferredList, blocked, promoted: [...promoted].sort() };
-
-    if (sessionUnblocked.size > 0) out.sessionUnblocked = [...sessionUnblocked].sort();
-
-    if (missingPins.length > 0) out.missingPins = missingPins;
-
-    if (transitions.error) out.setActiveError = transitions.error;
-
-    return out;
+  function policyDefers(policy, name) {
+    return config.enabled && !policy.pins.has(name) && !promoted.has(name) &&
+      (manual.has(name) ? !policy.guards.has(name) : policy.defers(name));
   }
 
-  function finishSynchronize(active, names, blocked) {
-    reconcileSets(new Set(active), new Set(names), blocked);
-
-    applyCompaction();
-
-    return result(active, { deferred: [...deferred].sort(), blocked: [...blocked].sort(), missingPins: missingPinNames(names) });
+  function deferredNames(policy = rules()) {
+    return new Set(config.enabled ? tools().map(tool => tool.name).filter(name => policyDefers(policy, name)) : []);
   }
 
-  function restoreDeclarations(tools, hidden) {
-    // Restore direct declarations without overriding host-owned hidden/codemode exposure.
-    manuallyDeferred.clear();
-    const current = new Set(activeNames());
+  function prepareLoadout(loadout) {
+    if (!config.enabled) return;
+    const policy = rules();
+    const hidden = deferredNames(policy);
 
-    const restored = transitions.write(tools.filter(tool =>
-      !hidden.has(tool.name) &&
-      ((tool.exposure !== "codemode" && tool.exposure !== "deferred") || current.has(tool.name)),
-    ).map(tool => tool.name));
-
-    const done = (active) => {
-      applyCompaction();
-
-      return result(active);
-    };
-
-    return settleTransition(restored, done);
+    return { hiddenDeclarations: loadout.declared.filter(({ name }) =>
+      policy.blocks(name) || loadout.getExposure(name) === "hidden" || hidden.has(name)).map(tool => tool.name) };
   }
 
-  function refreshDeferred(names, hidden, pins, guards, blocked) {
-    for (const name of names) {
-      if (blocked.has(name) || hidden.has(name)) {
-        // Hidden tools are not deferred: clear promotion / manual-defer residue.
-        promoted.delete(name);
-        manuallyDeferred.delete(name);
-        continue;
-      }
+  function searchableTools() {
+    const { blocks } = rules();
+    const active = new Set(pi.getActiveTools());
 
-      // Pins are re-forced active below; never auto-defer them even if only alwaysActive.
-      // Guards (neverDefer) never auto-defer. Promoted stay active until lifetime ends.
-      const configuredForDeferral = shouldDefer(name, config) || manuallyDeferred.has(name);
-
-      if (
-        configuredForDeferral &&
-        !guards.has(name) &&
-        !pins.has(name) &&
-        !promoted.has(name)
-      ) {
-        deferred.add(name);
-      }
-    }
+    return tools().filter(({ name, exposure }) => !active.has(name) && exposure !== "hidden" && !SPINE_NAMES.has(name) && !blocks(name));
   }
 
-  function deferredByPolicy(name) {
-    if (!config.enabled || pinNames().has(name) || demoteGuardNames().has(name) || promoted.has(name)) return false;
+  function withState(result, registry) {
+    if (sessionUnblocked.size) result.sessionUnblocked = sorted(sessionUnblocked);
 
-    if (!allNames().includes(name)) return false;
+    if (registry) {
+      const missing = [...registry.policy.pins].filter(name => !registry.names.has(name) || registry.hidden.has(name));
 
-    return shouldDefer(name, config) || manuallyDeferred.has(name);
-  }
-
-  /** Registered names the policy would defer; one registry pass for request filters. */
-  function deferredNames() {
-    const names = new Set();
-
-    if (!config.enabled) return names;
-
-    const pins = pinNames();
-    const guards = demoteGuardNames();
-
-    for (const tool of allTools()) {
-      const name = tool.name;
-
-      if (promoted.has(name) || pins.has(name) || guards.has(name)) continue;
-      if (shouldDefer(name, config) || manuallyDeferred.has(name)) names.add(name);
-    }
-
-    return names;
-  }
-
-  function synchronize({ resetPromotions = false } = {}) {
-    if (resetPromotions) promoted.clear();
-    deferred.clear();
-
-    const tools = allTools();
-    const names = tools.map(tool => tool.name);
-    const hidden = new Set(tools.filter(tool => tool.exposure === "hidden").map(tool => tool.name));
-
-    if (!config.enabled) return restoreDeclarations(tools, hidden);
-
-    const pins = pinNames();
-    const guards = demoteGuardNames();
-    const blocked = blockedNameSet(names);
-    const current = activeNames();
-    const known = new Set(names);
-
-    // Reconcile lost host activation before promotions can suppress deferral.
-    reconcileSets(new Set(current), known, blocked);
-    refreshDeferred(names, hidden, pins, guards, blocked);
-
-    // Keep currently active non-deferred, non-blocked tools; force pins into the set.
-    const next = current.filter((name) => !deferred.has(name) && !blocked.has(name) && !hidden.has(name));
-
-    for (const name of pins) {
-      if (known.has(name) && !blocked.has(name) && !hidden.has(name)) next.push(name);
-    }
-    // neverDefer alone does not force inactive tools active -- that is alwaysActive's job.
-
-    const active = transitions.write(next);
-
-    return settleTransition(active, resolved => finishSynchronize(resolved, names, blocked));
-  }
-
-  function setConfig(nextConfig, { resetPromotions = true, clearSessionUnblocks = true } = {}) {
-    config = nextConfig;
-    pinCache = null;
-    guardCache = null;
-
-    if (clearSessionUnblocks) sessionUnblocked.clear();
-
-    return synchronize({ resetPromotions });
-  }
-
-  function transitionResult(result, rejected) {
-    if (rejected.length > 0) {
-      result.rejected = rejected;
-      transitions.error ??= "Host did not apply the requested active-tool state";
+      if (missing.length) result.missingPins = missing.sort();
     }
 
     if (transitions.error) result.setActiveError = transitions.error;
@@ -250,253 +84,209 @@ export function createDeferredController(pi, initialConfig) {
     return result;
   }
 
-  function promote(requestedNames) {
-    const requested = uniqueNames(requestedNames);
-    const active = activeNames();
-    const activeSet = new Set(active);
-    const tools = allTools();
-    const registered = new Set(tools.map(tool => tool.name));
-    const hostHidden = new Set(tools.filter(tool => tool.exposure === "hidden").map(tool => tool.name));
-    const added = [];
-    const already = [];
-    const unknown = [];
-    const blocked = [];
-    const hidden = [];
+  function reconcile(resetPromotions, finish) {
+    if (resetPromotions) promoted.clear();
+    deferred.clear();
+    const view = registry();
+    const { names, entries, hidden, policy } = view;
+    const current = new Set(pi.getActiveTools());
+    const denied = new Set([...names].filter(policy.blocks));
+    const eligible = name => !hidden.has(name) && !denied.has(name);
+    let next;
 
-    for (const name of requested) {
-      if (!registered.has(name)) unknown.push(name);
-      else if (hostHidden.has(name)) hidden.push(name);
-      else if (nameIsBlocked(name)) blocked.push(name);
-      else if (activeSet.has(name)) already.push(name);
-      else added.push(name);
+    if (!config.enabled) {
+      manual.clear();
+      next = entries.filter(({ name, exposure }) => !hidden.has(name) &&
+        (current.has(name) || (exposure !== "codemode" && exposure !== "deferred"))).map(tool => tool.name);
+    } else {
+      // Drop stale overrides before computing policy so a lost promotion re-enters deferral now.
+      for (const name of promoted) if (!names.has(name) || !eligible(name) || !current.has(name)) promoted.delete(name);
+
+      for (const name of manual) if (!names.has(name) || !eligible(name)) manual.delete(name);
+
+      for (const name of names) if (eligible(name) && policyDefers(policy, name)) deferred.add(name);
+
+      next = [...current].filter(name => eligible(name) && !deferred.has(name));
+
+      for (const name of policy.pins) if (names.has(name) && eligible(name)) next.push(name);
     }
 
-    const finish = (actualNames) => {
-      const actual = new Set(actualNames);
-      const landed = added.filter(name => actual.has(name));
-      const confirmed = already.filter(name => actual.has(name));
-      const rejected = [...added, ...already].filter(name => !actual.has(name));
+    return settleTransition(transitions.write(next), active => {
+      const actual = new Set(active);
 
-      for (const name of [...landed, ...confirmed]) {
-        promoted.add(name);
-        manuallyDeferred.delete(name);
-        deferred.delete(name);
+      for (const name of deferred) if (actual.has(name)) deferred.delete(name);
+
+      if (config.enabled) for (const name of promoted) if (!actual.has(name)) promoted.delete(name);
+      applyCompaction();
+
+      return finish({ active, actual, view, denied });
+    });
+  }
+
+  function synchronize({ resetPromotions = false } = {}) {
+    return reconcile(resetPromotions, ({ active, view, denied }) => withState({
+      active, deferred: sorted(deferred), blocked: sorted(denied), promoted: sorted(promoted),
+    }, config.enabled && view));
+  }
+
+  function setConfig(next, { resetPromotions = true, clearSessionUnblocks = true } = {}) {
+    config = next;
+
+    if (clearSessionUnblocks) sessionUnblocked.clear();
+
+    return synchronize({ resetPromotions });
+  }
+
+  /** @param {Activation} request */
+  function change(request, view = registry()) {
+    const enable = request.kind === "promote";
+    const next = new Set(pi.getActiveTools());
+    const changed = [], already = [], unknown = [], hidden = [], refused = [];
+
+    for (const name of uniqueNames(request.names)) {
+      if (!view.names.has(name)) unknown.push(name);
+      else if (enable && view.hidden.has(name)) hidden.push(name);
+      else if (enable ? view.policy.blocks(name) : view.policy.guards.has(name)) refused.push(name);
+      else if (next.has(name) === enable) already.push(name);
+      else {
+        changed.push(name);
+
+        if (enable) next.add(name);
+        else next.delete(name);
       }
+    }
+
+    return settleTransition(transitions.write([...next]), active => {
+      const actual = new Set(active);
+      const rejected = [];
+
+      // Only confirmed changes alter policy. A host may accept a strict subset.
+      function confirm(name) {
+        if (actual.has(name) !== enable) {
+          rejected.push(name);
+
+          return false;
+        }
+
+        if (enable) {
+          promoted.add(name);
+          manual.delete(name);
+          deferred.delete(name);
+        } else {
+          promoted.delete(name);
+          manual.add(name);
+
+          if (!view.policy.blocks(name) && !view.hidden.has(name)) deferred.add(name);
+        }
+
+        return true;
+      }
+
+      const landed = changed.filter(confirm);
+      const kept = already.filter(confirm);
+
+      const receipt = enable
+        ? { added: landed, already: kept, unknown, blocked: refused }
+        : { removed: landed, alreadyInactive: kept, protected: refused, unknown };
 
       applyCompaction();
 
-      const result = { added: landed, already: confirmed, unknown, blocked };
-
-      if (hidden.length) result.hidden = hidden;
-
-      return transitionResult(result, rejected);
-    };
-
-    const maybe = transitions.write([...active, ...added]);
-
-    return settleTransition(maybe, finish);
+      return { ...receipt, ...(hidden.length && { hidden }), ...(rejected.length && { rejected }),
+        ...(transitions.error && { setActiveError: transitions.error }) };
+    });
   }
 
-  function demote(requestedNames) {
-    const requested = uniqueNames(requestedNames);
-    const tools = allTools();
-    const registered = new Set(tools.map(tool => tool.name));
-    const hidden = new Set(tools.filter(tool => tool.exposure === "hidden").map(tool => tool.name));
-    const active = activeNames();
-    const activeSet = new Set(active);
-    const guards = demoteGuardNames();
-    const removed = [];
-    const alreadyInactive = [];
-    const protectedTools = [];
-    const unknown = [];
+  function sessionUnblock(requested, { activate = true } = {}) {
+    const view = registry();
+    const unknown = [], already = [], notBlocked = [], unblocked = [], names = [];
 
-    for (const name of requested) {
-      if (!registered.has(name)) unknown.push(name);
-      else if (guards.has(name)) protectedTools.push(name);
-      else if (!activeSet.has(name)) alreadyInactive.push(name);
-      else removed.push(name);
-    }
-
-    const finish = (actualNames) => {
-      const actual = new Set(actualNames);
-      const landed = removed.filter(name => !actual.has(name));
-      const confirmed = alreadyInactive.filter(name => !actual.has(name));
-      const rejected = [...removed, ...alreadyInactive].filter(name => actual.has(name));
-
-      for (const name of [...landed, ...confirmed]) {
-        promoted.delete(name);
-        manuallyDeferred.add(name);
-
-        if (!nameIsBlocked(name) && !hidden.has(name)) deferred.add(name);
-      }
-
-      applyCompaction();
-
-      return transitionResult({ removed: landed, alreadyInactive: confirmed, protected: protectedTools, unknown }, rejected);
-    };
-
-    const removeSet = new Set(removed);
-    const maybe = transitions.write(active.filter(name => !removeSet.has(name)));
-
-    return settleTransition(maybe, finish);
-  }
-
-  /**
-   * True when any registered tool resolves to deferred catalog state -- the
-   * per-turn blurb gate, without building rows. Same precedence as
-   * formatCatalog (active > blocked > deferred): stale deferred names and
-   * host-failure overlaps never count. Short-circuits on the first hit.
-   */
-  function hasDeferred() {
-    if (deferred.size === 0) return false;
-    const active = new Set(activeNames());
-
-    for (const tool of allTools()) {
-      const name = tool.name ?? "";
-
-      if (tool.exposure === "hidden" || active.has(name) || !deferred.has(name) || nameIsBlocked(name)) continue;
-
-      return true;
-    }
-
-    return false;
-  }
-
-  function catalog({ filter, state } = {}) {
-    const active = new Set(activeNames());
-    const blocked = blockedNameSet();
-
-    return filterRows(formatCatalog(allTools(), deferred, active, blocked), { filter, state });
-  }
-
-  function deferredCount() {
-    const active = new Set(activeNames());
-    const blocked = blockedNameSet();
-    let count = 0;
-
-    for (const tool of allTools()) {
-      const name = tool.name ?? "";
-
-      if (tool.exposure === "hidden" || active.has(name) || blocked.has(name) || !deferred.has(name)) continue;
-
-      count++;
-    }
-
-    return count;
-  }
-
-  function status() {
-    const missingPins = missingPinNames();
-    const blocked = [...blockedNameSet()].sort();
-    const hidden = allTools().filter(tool => tool.exposure === "hidden");
-
-    const out = {
-      enabled: Boolean(config.enabled),
-      compaction: compactionStats(),
-      all: allNames().length,
-      active: activeNames().length,
-      deferred: deferredCount(),
-      blocked: blocked.length,
-      blockedNames: blocked,
-      promoted: promoted.size,
-    };
-
-    if (hidden.length) out.hidden = hidden.length;
-
-    if (sessionUnblocked.size > 0) out.sessionUnblocked = [...sessionUnblocked].sort();
-
-    if (missingPins.length > 0) out.missingPins = missingPins;
-
-    if (transitions.error) out.setActiveError = transitions.error;
-
-    return out;
-  }
-
-  /** Names currently promoted (sorted); the keep-pinned prompt consumes this. */
-  function promotedNames() {
-    return [...promoted].sort();
-  }
-
-  /** Config+prefix blocked names among registered tools (ignores session unblock). */
-  function configuredBlockedNames() {
-    return allNames()
-      .filter((name) => isBlocked(name, config))
-      .sort();
-  }
-
-  /**
-   * Human break-glass: exempt names from isBlocked for this process.
-   * Optionally activate them immediately (same as a successful promote).
-   * @returns {{ unblocked: string[], already: string[], unknown: string[], notBlocked: string[] }}
-   */
-  function activateUnblocked(requested, registered) {
-    // Only live session exemptions. A name that was never blocked stays deferred;
-    // persist-unblock activates names it actually removed from blockedTools.
-    const names = requested.filter(name => registered.has(name) && sessionUnblocked.has(name) && !nameIsBlocked(name));
-
-    return names.length > 0 ? promote(names) : { added: [], already: [], unknown: [], blocked: [] };
-  }
-
-  function sessionUnblock(requestedNames, { activate = true } = {}) {
-    const requested = uniqueNames(requestedNames);
-    const registered = new Set(allNames());
-    const unblocked = [];
-    const already = [];
-    const unknown = [];
-    const notBlocked = [];
-
-    for (const name of requested) {
-      if (!registered.has(name)) {
+    for (const name of uniqueNames(requested)) {
+      if (!view.names.has(name)) {
         unknown.push(name);
         continue;
       }
 
-      if (SPINE_NAMES.has(name)) {
-        already.push(name);
-        continue;
-      }
-
-      // Configured block (ignore current session exemption) -- else nothing to unblock.
-      if (!isBlocked(name, config)) {
-        notBlocked.push(name);
-        continue;
-      }
-
-      if (sessionUnblocked.has(name)) already.push(name);
+      if (SPINE_NAMES.has(name)) already.push(name);
+      else if (!view.policy.configuredBlock(name)) notBlocked.push(name);
+      else if (sessionUnblocked.has(name)) already.push(name);
       else {
         sessionUnblocked.add(name);
         unblocked.push(name);
       }
+
+      // A persisted edit may remove the block without ending a live session exemption.
+      if (sessionUnblocked.has(name)) names.push(name);
     }
 
-    const promotion = activate ? activateUnblocked(requested, registered) : { added: [], already: [], unknown: [], blocked: [] };
+    const promotion = activate && names.length ? change({ kind: "promote", names }, view) : { added: [], already: [], unknown: [], blocked: [] };
 
-    const finish = (settled) => ({ unblocked, already, unknown, notBlocked, promotion: settled });
-
-    return settleTransition(promotion, finish);
+    return settleTransition(promotion, settled => ({ unblocked, already, unknown, notBlocked, promotion: settled }));
   }
 
-  function clearSessionUnblocks() {
-    sessionUnblocked.clear();
+  function catalog(/** @type {CatalogFilter} */ options = {}) {
+    const active = new Set(pi.getActiveTools());
+
+    return filterRows(formatCatalog(tools(), deferred, active, rules().blocks), options);
   }
 
+  function hasDeferred() {
+    if (!deferred.size) return false;
+    const active = new Set(pi.getActiveTools());
+    const { blocks } = rules();
+
+    return tools().some(tool => catalogState(tool, tool.name, deferred, active, blocks) === "deferred");
+  }
+
+  function status() {
+    const view = registry();
+    const current = pi.getActiveTools();
+    const active = new Set(current);
+    const denied = new Set([...view.names].filter(view.policy.blocks));
+    const count = view.entries.filter(tool => catalogState(tool, tool.name, deferred, active, view.policy.blocks) === "deferred").length;
+
+    return withState({ enabled: Boolean(config.enabled), compaction: compactor.stats(), all: view.entries.length,
+      active: current.length, deferred: count, blocked: denied.size, blockedNames: sorted(denied), promoted: promoted.size,
+      ...(view.hidden.size && { hidden: view.hidden.size }) }, view);
+  }
+
+  // Request declarations can predate activation. Never remove a provider-native
+  // tool absent from our registry unless an explicit block rule covers its name.
+  function prepareRequest() {
+    return reconcile(false, ({ actual: active, view: { policy } }) => {
+      const excluded = new Set();
+
+      for (const { name, exposure } of tools()) {
+        if (exposure === "hidden" || !active.has(name) || policyDefers(policy, name)) excluded.add(name);
+      }
+
+      return { priority: config.toolPriority, excludes: name => excluded.has(name) || policy.blocks(name) };
+    });
+  }
+
+  function pinnable() {
+    const { configuredBlock } = rules();
+    const pinned = new Set(config.alwaysActive);
+
+    return sorted(promoted).filter(name => !pinned.has(name) && !configuredBlock(name));
+  }
+
+  // The public mutation boundary serializes the whole read/decide/confirm cycle.
   return {
     applyCompaction: () => transitions.serialize(applyCompaction),
-    restoreCompaction: () => transitions.serialize(schemaCompactor.restore),
-    catalog,
-    clearSessionUnblocks: () => transitions.serialize(clearSessionUnblocks),
-    compactionStats,
-    configuredBlockedNames,
-    demote: (names) => transitions.serialize(() => demote(names)),
-    deferredNames,
-    hasDeferred,
-    isNameBlocked: nameIsBlocked,
-    isNameDeferred: deferredByPolicy,
-    promote: (names) => transitions.serialize(() => promote(names)),
-    promotedNames,
+    restoreCompaction: () => transitions.serialize(compactor.restore),
+    get config() { return config; },
+    catalog, status, deferredNames, hasDeferred, pinnable, prepareLoadout, searchableTools,
+    prepareRequest: () => transitions.serialize(prepareRequest),
+    clearSessionUnblocks: () => transitions.serialize(() => sessionUnblocked.clear()),
+    compactionStats: compactor.stats,
+    configuredBlockedNames: () => tools().map(tool => tool.name).filter(rules().configuredBlock).sort(),
+    isNameBlocked: name => rules().blocks(name),
+    isNameDeferred: name => Boolean(policyDefers(rules(), name) && tools().some(tool => tool.name === name)),
+    promotedNames: () => sorted(promoted),
+    demote: names => transitions.serialize(() => change({ kind: "demote", names })),
+    promote: names => transitions.serialize(() => change({ kind: "promote", names })),
     sessionUnblock: (names, options) => transitions.serialize(() => sessionUnblock(names, options)),
     setConfig: (next, options) => transitions.serialize(() => setConfig(next, options)),
-    status,
-    synchronize: (options) => transitions.serialize(() => synchronize(options)),
+    synchronize: options => transitions.serialize(() => synchronize(options)),
   };
 }

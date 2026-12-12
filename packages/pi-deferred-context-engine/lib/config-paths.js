@@ -30,7 +30,9 @@ export function detectAgentConfigKind(argv = process.argv, execPath = process.ex
   const names = [...(Array.isArray(argv) ? argv.slice(0, 2) : []), execPath].flatMap(binaryName);
 
   try {
-    if (typeof Bun !== "undefined" && Bun.main) names.push(...binaryName(String(Bun.main)));
+    const main = globalThis.Bun?.main;
+
+    if (main) names.push(...binaryName(String(main)));
   } catch { /* optional host */ }
 
   if (["omp", "zmp"].some(name => names.includes(name))) return "omp";

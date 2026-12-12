@@ -3,53 +3,32 @@ import { DEFERRED_SUBCOMMANDS, UNBLOCK_PERSIST_FLAG, isUnblockFlag, parseDeferre
 import { blockedToolsCautionWarnings, emptyPinReplaceWarnings, hasBlockedConfig, loadConfig, removeBlockedTools, userConfigPath } from "./config.js";
 import { effectivePolicy, isNativePromptOptions, projectPromptResources, optimizeSystemPrompt, schemaAudit, normalizeSystemPromptText } from "./context.js";
 
-function rows(values) {
-  return values.map(value => ({ value, label: value }));
+function matches(values, prefix) {
+  const rows = [];
+
+  for (const value of values) {
+    if (value.startsWith(prefix)) rows.push({ value, label: value });
+  }
+
+  return rows.length ? rows : null;
 }
 
-function subcommandRows(head) {
-  const matches = DEFERRED_SUBCOMMANDS.filter(name => name.startsWith(head));
-
-  return matches.length > 0 ? rows(matches) : null;
-}
-
-function flagRows(last) {
-  const matches = [UNBLOCK_PERSIST_FLAG].filter(flag => flag.startsWith(last));
-
-  return matches.length > 0 ? rows(matches) : null;
-}
-
-function unblockRows(args, controller) {
-  const last = args[args.length - 1] || "";
-  const typed = args.filter(token => token !== "" && !isUnblockFlag(token));
-  const pool = (controller.configuredBlockedNames() || []).filter(name => !typed.includes(name));
-  const candidates = pool.filter(name => name.startsWith(last));
-
-  if (typed.length > 0 && !args.includes(UNBLOCK_PERSIST_FLAG)) candidates.push(UNBLOCK_PERSIST_FLAG);
-
-  const matches = candidates.filter(value => value.startsWith(last));
-
-  return matches.length > 0 ? rows(matches) : null;
-}
-
-/**
- * Tab completions for /deferred: subcommands, then blocked tool names and
- * --persist once a name is present.
- */
 export function deferredCommandCompletions(prefix, controller) {
-  const input = String(prefix ?? "").trimStart();
-  const tokens = input === "" ? [] : input.split(/\s+/);
+  const [head, ...args] = String(prefix ?? "").trimStart().split(/\s+/);
+  const command = head.toLowerCase();
 
-  if (tokens.length === 0) return rows(DEFERRED_SUBCOMMANDS);
+  if (!args.length) return matches(DEFERRED_SUBCOMMANDS, command);
 
-  const head = tokens[0].toLowerCase();
-  const args = tokens.slice(1);
+  if (command !== "unblock") return null;
+  const last = args.at(-1);
 
-  if (tokens.length === 1) return subcommandRows(head);
+  if (isUnblockFlag(last)) return matches([UNBLOCK_PERSIST_FLAG], last);
+  const typed = new Set(args.filter(token => token && !isUnblockFlag(token)));
+  const candidates = (controller.configuredBlockedNames() ?? []).filter(name => !typed.has(name));
 
-  if (head !== "unblock") return null;
+  if (typed.size && !args.includes(UNBLOCK_PERSIST_FLAG)) candidates.push(UNBLOCK_PERSIST_FLAG);
 
-  return isUnblockFlag(args[args.length - 1] || "") ? flagRows(args[args.length - 1]) : unblockRows(args, controller);
+  return matches(candidates, last);
 }
 
 function notifyTransition(ctx, text, state, level = "info") {
@@ -73,29 +52,28 @@ function sessionSummary(session) {
   return { unblocked: session.unblocked, already: session.already, notBlocked: session.notBlocked, unknown: session.unknown };
 }
 
-export function createDeferredCommand(pi, controller, getConfig, setConfig) {
+export function createDeferredCommand(pi, controller) {
   function notices(ctx, warnings) {
     for (const warning of warnings) ctx.ui.notify(warning, "warning");
   }
 
-  async function reload(_parsed, ctx) {
+  async function reload(ctx) {
     const config = loadConfig(userConfigPath(), { strict: true });
 
-    setConfig(config);
     notices(ctx, emptyPinReplaceWarnings(config));
     notices(ctx, blockedToolsCautionWarnings(config));
-    const state = await controller.setConfig(config, { resetPromotions: true, clearSessionUnblocks: true });
+    const state = await controller.setConfig(config);
 
     notifyTransition(ctx, stateText("reloaded", state), state);
   }
 
-  async function apply(_parsed, ctx) {
+  async function apply(ctx) {
     const state = await controller.synchronize({ resetPromotions: true });
 
     notifyTransition(ctx, stateText("applied", state), state);
   }
 
-  function blocked(_parsed, ctx) {
+  function blocked(ctx) {
     const names = controller.configuredBlockedNames();
     const session = controller.status().sessionUnblocked || [];
 
@@ -117,10 +95,10 @@ export function createDeferredCommand(pi, controller, getConfig, setConfig) {
     const persisted = removeBlockedTools(names, userConfigPath());
     const config = loadConfig(userConfigPath(), { strict: true });
 
-    setConfig(config);
     await controller.setConfig(config, { resetPromotions: false, clearSessionUnblocks: false });
     const session = await controller.sessionUnblock(names, { activate: true });
-    const persistedNowOpen = persisted.removed.filter(name => session.notBlocked.includes(name));
+    const open = new Set(session.notBlocked);
+    const persistedNowOpen = persisted.removed.filter(name => open.has(name));
     const promotion = persistedNowOpen.length > 0 ? await controller.promote(persistedNowOpen) : session.promotion;
 
     notifyTransition(ctx, "persist removed from blockedTools: " + (persisted.removed.join(", ") || "(none)") +
@@ -128,8 +106,9 @@ export function createDeferredCommand(pi, controller, getConfig, setConfig) {
       " | session: " + JSON.stringify(sessionSummary(session)), session.promotion.setActiveError ? session.promotion : promotion);
   }
 
+  /** @param {Extract<import("./params.js").Command, {value:"unblock"}>} parsed */
   async function unblock(parsed, ctx) {
-    const names = parsed.names || [];
+    const { names } = parsed;
 
     if (names.length === 0) return unblockUsage(controller, ctx);
 
@@ -140,12 +119,12 @@ export function createDeferredCommand(pi, controller, getConfig, setConfig) {
       " (new session or reload clears; --persist to edit config)", session.promotion);
   }
 
-  function audit(_parsed, ctx) {
+  function audit(ctx) {
     const options = isFunction(ctx.getSystemPromptOptions) ? (ctx.getSystemPromptOptions() || {}) : {};
     const prompt = isFunction(ctx.getSystemPrompt) ? ctx.getSystemPrompt() : "";
     const text = normalizeSystemPromptText(prompt);
     const schemas = schemaAudit(pi.getAllTools(), pi.getActiveTools());
-    const config = getConfig();
+    const { config } = controller;
     const policy = effectivePolicy(config);
     let summary;
 
@@ -169,9 +148,9 @@ export function createDeferredCommand(pi, controller, getConfig, setConfig) {
       (state.missingPins ? " | MISSING PINS: " + state.missingPins.join(", ") : "");
   }
 
-  function status(_parsed, ctx) {
+  function status(ctx) {
     const state = controller.status();
-    const config = getConfig();
+    const { config } = controller;
 
     notices(ctx, blockedToolsCautionWarnings(config));
     notifyTransition(ctx, "deferred " + (state.enabled ? "on" : "off") + " | all=" + state.all + " active=" + state.active + " deferred=" + state.deferred +
@@ -180,7 +159,7 @@ export function createDeferredCommand(pi, controller, getConfig, setConfig) {
       state.missingPins || hasBlockedConfig(config) ? "warning" : "info");
   }
 
-  const handlers = { reload, apply, blocked, unblock, audit, status, config: (_parsed, ctx) => ctx.ui.notify("config: " + userConfigPath(), "info") };
+  const handlers = { reload, apply, blocked, audit, status, config: ctx => ctx.ui.notify("config: " + userConfigPath(), "info") };
 
   return async (args, ctx) => {
     const parsed = parseDeferredCommand(args);
@@ -191,7 +170,10 @@ export function createDeferredCommand(pi, controller, getConfig, setConfig) {
       return;
     }
 
-    try { await handlers[parsed.value](parsed, ctx); }
+    try {
+      if (parsed.value === "unblock") await unblock(parsed, ctx);
+      else await handlers[parsed.value](ctx);
+    }
     catch (error) { ctx.ui.notify("deferred error: " + (error instanceof Error ? error.message : String(error)), "error"); }
   };
 }

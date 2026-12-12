@@ -15,7 +15,7 @@ function isPromptHiddenSkill(skill) {
   return skill?.disableModelInvocation === true || skill?.hide === true;
 }
 
-function visibleSkills(skills = []) {
+export function visibleSkills(skills = []) {
   return skills.filter((skill) => !isPromptHiddenSkill(skill));
 }
 
@@ -170,16 +170,15 @@ export function partitionSkills(allSkills, config) {
 }
 
 function stripSkillIndex(prompt, { visible, promptSkills, deferSkills }) {
-  if (!deferSkills || visible.length === 0) return { prompt, count: 0, chars: 0 };
+  if (!deferSkills || visible.length === 0) return { prompt, chars: 0 };
   const index = findSkillIndex(prompt, visible);
-  const count = visible.length - promptSkills.length;
 
-  if (!index) return { prompt, count, chars: 0 };
+  if (!index) return { prompt, chars: 0 };
   const lf = promptSkills.length > 0 ? formatSkillIndex(promptSkills) : "";
   const replacement = index.text.includes("\r\n") && lf ? lf.replace(/\n/g, "\r\n") : lf;
 
   return { prompt: prompt.slice(0, index.at) + replacement + prompt.slice(index.at + index.text.length),
-    count, chars: index.text.length - replacement.length };
+    chars: index.text.length - replacement.length };
 }
 
 // Only event-owned options can be edited; forced prompts remain opaque.
@@ -211,9 +210,11 @@ export function optimizeSystemPrompt(systemPrompt, options = {}, config = {}) {
   const beforeChars = prompt.length;
   const allSkills = options.skills || [];
   const skills = partitionSkills(allSkills, config);
+
   const duplicates = config.deduplicateContext === false
     ? { prompt, duplicateFiles: 0, duplicateContextChars: 0 }
     : deduplicatePrompt(prompt, options.contextFiles || []);
+
   const deferred = stripSkillIndex(duplicates.prompt, skills);
 
   // Hidden skills remain searchable, but never acquire prompt visibility.
@@ -222,7 +223,7 @@ export function optimizeSystemPrompt(systemPrompt, options = {}, config = {}) {
     skills: skills.skills,
     stats: { beforeChars, afterChars: deferred.prompt.length, removedChars: beforeChars - deferred.prompt.length,
       duplicateFiles: duplicates.duplicateFiles, duplicateContextChars: duplicates.duplicateContextChars,
-      deferredSkills: skills.deferSkills ? deferred.count + allSkills.filter(isPromptHiddenSkill).length : 0,
+      deferredSkills: skills.deferSkills ? allSkills.length - skills.promptSkills.length : 0,
       deferredSkillChars: deferred.chars },
   };
 }

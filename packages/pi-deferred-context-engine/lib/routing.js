@@ -78,48 +78,42 @@ function prioritizeText(text, policy) {
   return stripped.endsWith(policy) ? stripped : stripped + "\n\n" + policy;
 }
 
+// Change only eligible blocks; identities and non-text fields carry provider cache metadata.
+function projectTail(blocks, accepts, project) {
+  if (!Array.isArray(blocks)) return blocks;
+  const last = blocks.findLastIndex(accepts);
+  let result;
+
+  for (let i = 0; i <= last; i++) {
+    const block = blocks[i];
+
+    if (!accepts(block)) continue;
+    const updated = project(block, i === last);
+
+    if (updated === block) continue;
+    result ??= blocks.slice();
+    result[i] = updated;
+  }
+
+  return result ?? blocks;
+}
+
 function prioritizeContent(content, policy) {
   if (isString(content)) return prioritizeText(content, policy);
 
-  if (!Array.isArray(content)) return content;
-  const last = content.findLastIndex(block => isString(block?.text));
+  return projectTail(content, block => isString(block?.text), (block, last) => {
+    const text = prioritizeText(block.text, last ? policy : "");
 
-  if (last < 0) return content;
-  let projected;
-
-  // A later package can append another instruction block after our guidance.
-  // Clean every text block, but publish the current policy only at the tail.
-  for (let index = 0; index < content.length; index++) {
-    if (!isString(content[index]?.text)) continue;
-    const text = prioritizeText(content[index].text, index === last ? policy : "");
-
-    if (text === content[index].text) continue;
-    projected ??= content.slice();
-    projected[index] = { ...content[index], text };
-  }
-
-  return projected ?? content;
+    return text === block.text ? block : { ...block, text };
+  });
 }
 
 function systemMessages(messages, policy) {
-  if (!Array.isArray(messages)) return messages;
-  const last = messages.findLastIndex(message => message.role === "system" || message.role === "developer");
+  return projectTail(messages, item => item.role === "system" || item.role === "developer", (message, last) => {
+    const content = prioritizeContent(message.content, last ? policy : "");
 
-  if (last < 0) return messages;
-  let projected;
-
-  for (let index = 0; index < messages.length; index++) {
-    const message = messages[index];
-
-    if (message.role !== "system" && message.role !== "developer") continue;
-    const content = prioritizeContent(message.content, index === last ? policy : "");
-
-    if (content === message.content) continue;
-    projected ??= messages.slice();
-    projected[index] = { ...message, content };
-  }
-
-  return projected ?? messages;
+    return content === message.content ? message : { ...message, content };
+  });
 }
 
 function geminiInstruction(payload, policy, priority, isBlocked) {
@@ -175,16 +169,13 @@ export function prioritizeContext(messages, priority = [], isBlocked = () => fal
   if (!Array.isArray(messages)) return messages;
   const policy = toolPriorityGuidance(priority);
   const sectionText = toolPriorityText(priority);
-  const lastSystem = messages.findLastIndex(message => message.role === "system");
-  let changed = false;
 
-  const projected = messages.map((message, index) => {
-    if (message.role !== "system") return message;
+  return projectTail(messages, message => message.role === "system", (message, last) => {
     const updates = {};
 
     for (const key of ["tools", "toolsAdded"]) updateDeclarations(updates, message, key, priority, isBlocked);
 
-    const currentPolicy = index === lastSystem ? sectionText : "";
+    const currentPolicy = last ? sectionText : "";
 
     if (isObject(message.sections)) {
       // Pi replays sections and supplies the tag wrappers. Preserve null deletion patches.
@@ -202,16 +193,11 @@ export function prioritizeContext(messages, priority = [], isBlocked = () => fal
         updates.sections = sections;
       }
     } else {
-      const content = prioritizeContent(message.content, index === lastSystem ? policy : "");
+      const content = prioritizeContent(message.content, last ? policy : "");
 
       if (content !== message.content) updates.content = content;
     }
 
-    if (Object.keys(updates).length === 0) return message;
-    changed = true;
-
-    return { ...message, ...updates };
+    return Object.keys(updates).length ? { ...message, ...updates } : message;
   });
-
-  return changed ? projected : messages;
 }

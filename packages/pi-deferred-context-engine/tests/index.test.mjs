@@ -897,13 +897,13 @@ test("TUI commands expose rejected host transitions instead of reporting success
     const { createDeferredController } = await import("../lib/engine.js");
     const { createDeferredCommand } = await import("../lib/commands.js");
     const { loadConfig } = await import("../lib/config.js");
-    let config = loadConfig(file);
+    const config = loadConfig(file);
 
     const pi = { getAllTools: () => [{ name: "read" }, { name: "search_tools" }], getActiveTools: () => [],
       async setActiveTools() { throw new Error("host refused update"); } };
 
     const controller = createDeferredController(pi, config);
-    const handler = createDeferredCommand(pi, controller, () => config, next => { config = next; });
+    const handler = createDeferredCommand(pi, controller);
 
     for (const command of ["apply", "reload", "status", "unblock read", "unblock read --persist"]) {
       const notices = [];
@@ -1195,7 +1195,7 @@ test("skill catalog visibility respects hidden pins and disabled deferral", asyn
   ];
 
   let config = { enabled: true, deferSkills: true, activeSkills: ["pinned", "hidden", "disabled"] };
-  registerDeferredTools({ registerTool: tool => registered.set(tool.name, tool) }, { catalog: () => [] }, () => config, () => skills);
+  registerDeferredTools({ registerTool: tool => registered.set(tool.name, tool) }, { catalog: () => [], get config() { return config; } }, () => skills);
   const list = params => registered.get("list_capabilities").execute("catalog", { kind: "skill", ...params });
   const initial = await list({});
   assert.deepEqual(Object.fromEntries(initial.details.rows.map(row => [row.name, row.state])), {

@@ -276,8 +276,14 @@ Cleanup is idempotent and does not read the host registry or change active tools
 so a reloaded runtime can reuse host schema objects without losing their original
 annotations. Hosts must deliver the shutdown event before discarding the runtime.
 
-Compaction first restores its still-owned changes and inspects the current catalog, so added/replaced registrations and shared schemas do not retain stale truncated documentation. Pruning is transactional: frozen or non-reversible annotation objects leave the schema unchanged, rather than partially compacted. Description limits include the suffix and do not split valid surrogate pairs. The undo log is internal and opaque; it is not a formal proof of arbitrary host-object behavior. Compaction savings measure serialized parameter-schema UTF-8 bytes, not JavaScript
-string length or provider tokens. See `config.example.json` and `tests/compact.test.mjs`.
+Compaction tracks the schema objects it edits, not just tool names. If the owners,
+full-schema selection or description cap change, DCE restores its edits before
+reapplying policy. An unchanged selection reuses its last pass. DCE skips schemas
+with accessor properties instead of calling getters to measure their size.
+Pruning is transactional: a frozen or non-reversible edit rolls back the schema.
+Description caps include the suffix and do not split valid surrogate pairs.
+Savings measure serialized schema bytes in UTF-8, not provider tokens. See
+`config.example.json` and `tests/compact.test.mjs`.
 
 ## Layout
 
@@ -285,9 +291,10 @@ string length or provider tokens. See `config.example.json` and `tests/compact.t
 `lib/commands.js` handles human commands; `lib/params.js` validates their inputs.
 `lib/render.js` formats calls and results. `lib/rows.js` adapts host arguments and
 uses the host TUI for layout without changing model text.
-`lib/engine.js` owns pin/guard/block/promotion state, while `lib/transitions.js` owns
-synchronous/asynchronous host writes and their confirmation. `lib/compact.js`
-owns reversible schema edits. `lib/config.js` merges policy; `lib/config-parse.js`,
+`lib/engine.js` applies the same policy to activation, declaration filtering and
+search. `lib/transitions.js` serializes host writes and checks which changes took
+effect. `lib/catalog.js` filters and ranks candidates. `lib/compact.js` owns
+reversible schema edits. `lib/config.js` merges and indexes policy; `lib/config-parse.js`,
 `lib/config-paths.js`, and `lib/config-store.js` isolate parsing, path precedence,
 and atomic persistence. `lib/context.js` owns prompt factoring; `lib/routing.js`
 projects instructions and declarations without mutating stored history.
@@ -298,6 +305,7 @@ From the repo root with Node 22.19+:
 
 ```bash
 npm install --prefix packages/pi-deferred-context-engine
+npm run typecheck --prefix packages/pi-deferred-context-engine
 npm test --prefix packages/pi-deferred-context-engine
 ```
 

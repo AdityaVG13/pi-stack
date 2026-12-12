@@ -318,3 +318,58 @@ test("compactor undo respects owner descriptor locks without breaking promotion"
   assert.equal(JSON.stringify(frozen), ownerSnapshot);
   assert.ok(Object.isFrozen(frozen));
 });
+
+test("compaction walks data descriptors without invoking schema-map or array getters", () => {
+  let accessed = false;
+
+  const rejectRead = () => {
+    accessed = true;
+    throw new Error("owner getter");
+  };
+
+  const properties = { regular: { description: LONG } };
+  Object.defineProperty(properties, "lazy", { get: rejectRead, enumerable: true });
+  const anyOf = [{ description: LONG }];
+  Object.defineProperty(anyOf, 1, { get: rejectRead, enumerable: true });
+  const undo = pruneSchemaInPlace({ properties, anyOf }, { maxChars: 20 });
+  assert.ok(properties.regular.description.length <= 20);
+  assert.ok(anyOf[0].description.length <= 20);
+  restorePrunedSchema(undo);
+  assert.equal(properties.regular.description, LONG);
+  assert.equal(anyOf[0].description, LONG);
+
+  const tools = [{ name: "query", parameters: { properties, anyOf } }];
+  const controller = createDeferredController({ getAllTools: () => tools }, { enabled: true, compactSchemas: { enabled: true } });
+  controller.applyCompaction();
+  assert.equal(accessed, false);
+});
+
+test("a properties map shared with literal data cannot be pruned via its children", () => {
+  const properties = { note: { description: LONG, examples: ["literal"] } };
+  const schema = { type: "object", properties, const: properties, description: LONG };
+  const undo = pruneSchemaInPlace(schema, { maxChars: 20 });
+  assert.deepEqual(schema.const.note, { description: LONG, examples: ["literal"] });
+  assert.ok(schema.description.length <= 20);
+  restorePrunedSchema(undo);
+  assert.equal(schema.description, LONG);
+});
+
+test("compaction tracks schema owners across duplicate names and live policy edits", () => {
+  const tools = [bigSchema(), bigSchema()].map(parameters => ({ name: "read", parameters }));
+  const originals = structuredClone(tools);
+  const compactSchemas = { enabled: true, maxParamDescriptionChars: 40, keepFull: [] };
+  const controller = createDeferredController({ getAllTools: () => tools }, { enabled: true, compactSchemas });
+  controller.applyCompaction();
+
+  for (const { parameters } of tools) assert.ok(parameters.description.length <= 40);
+  compactSchemas.keepFull.push("read");
+  controller.applyCompaction();
+  assert.deepEqual(tools, originals);
+  compactSchemas.keepFull.length = 0;
+  compactSchemas.maxParamDescriptionChars = 18;
+  controller.applyCompaction();
+
+  for (const { parameters } of tools) assert.ok(parameters.description.length <= 18);
+  controller.restoreCompaction();
+  assert.deepEqual(tools, originals);
+});

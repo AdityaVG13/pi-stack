@@ -36,7 +36,7 @@ function updateUserConfig(file, update) {
 
   try { fd = fs.openSync(lock, "wx", 0o600); }
   catch (error) {
-    if (error.code === "EEXIST") {
+    if (error instanceof Error && "code" in error && error.code === "EEXIST") {
       throw Object.assign(new Error("Config busy; retry after the writer finishes. Inspect any stale lock before removing it: " + lock), { code: "busy" });
     }
 
@@ -68,7 +68,7 @@ export function removeBlockedTools(names, configPath = userConfigPath()) {
   if (clean.length === 0) return { removed: [], missing: [] };
 
   return updateUserConfig(configPath, (file, raw) => {
-    const existing = Array.isArray(raw.blockedTools) ? raw.blockedTools : [];
+    const existing = raw.blockedTools ?? [];
     const existingSet = new Set(existing);
     const removed = clean.filter(name => existingSet.has(name));
     const missing = clean.filter(name => !existingSet.has(name));
@@ -90,8 +90,9 @@ export function addAlwaysActive(names, configPath = userConfigPath()) {
   if (clean.length === 0) return [];
 
   return updateUserConfig(configPath, (file, raw) => {
-    const existing = Array.isArray(raw.alwaysActive) ? raw.alwaysActive : [];
-    const added = clean.filter(name => !existing.includes(name));
+    const existing = raw.alwaysActive ?? [];
+    const pinned = new Set(existing);
+    const added = clean.filter(name => !pinned.has(name));
 
     if (added.length === 0) return [];
     raw.alwaysActive = [...existing, ...added];

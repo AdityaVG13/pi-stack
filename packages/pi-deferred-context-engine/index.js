@@ -1,41 +1,21 @@
 import { isObject, isFunction } from "./lib/decode.js";
-/** Factory-style deferred context for registered Pi tools and skills. */
-
-
 import { registerDeferredTools } from "./lib/tools.js";
-import {
-  addAlwaysActive,
-  blockedToolsCautionWarnings,
-  loadConfig,
-} from "./lib/config.js";
-import { isNativePromptOptions, projectPromptResources, optimizeSystemPrompt, normalizeSystemPromptText, projectSystemPrompt } from "./lib/context.js";
+import { addAlwaysActive, blockedToolsCautionWarnings, loadConfig } from "./lib/config.js";
+import { visibleSkills, isNativePromptOptions, projectPromptResources, optimizeSystemPrompt, normalizeSystemPromptText, projectSystemPrompt } from "./lib/context.js";
 import { prioritizeContext, prioritizePayload, toolPriorityText, toolPriorityGuidance } from "./lib/routing.js";
 import { createDeferredController } from "./lib/engine.js";
-
 import { createDeferredCommand, deferredCommandCompletions } from "./lib/commands.js";
 
 export { parseToolNames, parseSearchToolsParams, parseDeferredCommand } from "./lib/params.js";
 
-/**
- * Prompt options for optimizeSystemPrompt / skill catalog.
- * Pi: event.systemPromptOptions. OMP: often absent on the event; try ctx.getSystemPromptOptions.
- */
 function resolveSystemPromptOptions(event, ctx) {
-  if (event?.systemPromptOptions && isObject(event.systemPromptOptions)) {
-    return event.systemPromptOptions;
-  }
+  if (isObject(event?.systemPromptOptions)) return event.systemPromptOptions;
 
-  if (ctx && isFunction(ctx.getSystemPromptOptions)) {
-    try {
-      const options = ctx.getSystemPromptOptions();
+  try {
+    const options = ctx?.getSystemPromptOptions?.();
 
-      if (options && isObject(options)) return options;
-    } catch {
-      // Host without options: no skill catalog is available this turn.
-    }
-  }
-
-  return {};
+    return isObject(options) ? options : {};
+  } catch { return {}; } // Older hosts may not expose prompt resources this turn.
 }
 
 // Stable bytes for Anthropic tools/system cache: do NOT embed a changing
@@ -48,61 +28,47 @@ const DEFERRED_TOOLS_TEXT =
 const DEFERRED_TOOLS_BLURB = "<deferred_tools>\n" + DEFERRED_TOOLS_TEXT + "\n</deferred_tools>";
 
 export default function piDeferredContextEngine(pi) {
-  let config = loadConfig();
+  const controller = createDeferredController(pi, loadConfig());
   let skills = [];
-  const controller = createDeferredController(pi, config);
+  let revision = 0;
+  const asked = new Set();
 
-  registerDeferredTools(pi, controller, () => config, () => skills);
-
+  registerDeferredTools(pi, controller, () => skills);
   pi.registerCommand("deferred", {
     description: "Deferred context: status | audit | apply | reload | config | blocked | unblock",
     getArgumentCompletions: prefix => deferredCommandCompletions(prefix, controller),
-    handler: createDeferredCommand(pi, controller, () => config, next => { config = next; }),
+    handler: createDeferredCommand(pi, controller),
   });
 
-  const promotionKeepAsked = new Set();
-  let sessionRevision = 0;
-
   pi.on("session_shutdown", () => {
-    sessionRevision++;
+    revision++;
 
     return controller.restoreCompaction();
   });
   pi.on("session_start", async (_event, ctx) => {
-    sessionRevision++;
-    promotionKeepAsked.clear();
+    revision++;
+    asked.clear();
+    await controller.clearSessionUnblocks();
+    await controller.synchronize({ resetPromotions: true });
 
-    await Promise.resolve(controller.clearSessionUnblocks());
-
-    await Promise.resolve(controller.synchronize({ resetPromotions: true }));
-
-    // Surface block CAUTION once per session so operators notice deny-lists.
-    if (isFunction(ctx?.ui?.notify)) {
-      for (const warning of blockedToolsCautionWarnings(config)) {
-        ctx.ui.notify(warning, "warning");
-      }
-    }
+    for (const warning of blockedToolsCautionWarnings(controller.config)) ctx?.ui?.notify?.(warning, "warning");
   });
   pi.on("before_agent_start", async (event, ctx) => {
-    const promptOptions = resolveSystemPromptOptions(event, ctx);
+    const options = resolveSystemPromptOptions(event, ctx);
 
-    if (!config.enabled) {
-      // Prompt-visible only when deferral is off.
-      skills = (promptOptions.skills || []).filter(
-        (s) => !s.disableModelInvocation && s.hide !== true,
-      );
+    if (!controller.config.enabled) {
+      skills = visibleSkills(options.skills ?? []);
 
       return {};
     }
 
-    // OMP rebuilds the base prompt between before_agent_start attempts and rolls the active
-    // set back, so writing it here trips the host's repeated-policy guard. The context event
-    // repairs activation per provider call instead.
+    // Pi owns the options and renders after hooks. OMP rolls back activation on
+    // each attempt, so wait for its request boundary rather than retriggering it.
     if (isNativePromptOptions(event.systemPromptOptions)) {
-      await Promise.resolve(controller.synchronize());
-      const resources = projectPromptResources(promptOptions, config);
-      const sections = { ...promptOptions.sections };
-      const priority = toolPriorityText(config.toolPriority);
+      await controller.synchronize();
+      const resources = projectPromptResources(options, controller.config);
+      const sections = { ...options.sections };
+      const priority = toolPriorityText(controller.config.toolPriority);
       delete sections.deferred_tools;
       delete sections.dce_tool_priority;
 
@@ -110,156 +76,90 @@ export default function piDeferredContextEngine(pi) {
 
       if (priority) sections.dce_tool_priority = priority;
       skills = resources.skills;
-      promptOptions.contextFiles = resources.contextFiles;
-      promptOptions.skills = resources.promptSkills;
-      promptOptions.sections = sections;
+      Object.assign(options, { contextFiles: resources.contextFiles, skills: resources.promptSkills, sections });
 
-      // Pi renders after all hooks and reconciles selectedTools with activation.
       return {};
     }
 
-    const promptText = normalizeSystemPromptText(event.systemPrompt);
-    const optimized = optimizeSystemPrompt(promptText, promptOptions, config);
-    // Searchable catalog includes hide / disable-model-invocation skills so
-    // lean installs can still activate them via search_tools -- when the host
-    // supplies skills (Pi systemPromptOptions or OMP getSystemPromptOptions).
+    const prompt = normalizeSystemPromptText(event.systemPrompt);
+    const optimized = optimizeSystemPrompt(prompt, options, controller.config);
     skills = optimized.skills;
 
-    // Fixed guidance only -- do not dump the full deferred catalog (that undoes schema savings).
-    // Admin tools (promote_tools, list_capabilities) may themselves be deferred; search_tools is the spine.
-    // Presence only (the blurb carries no count): hasDeferred answers from
-    // sets, without building and sorting catalog rows.
-    const blurb = [
-      controller.hasDeferred() ? DEFERRED_TOOLS_BLURB : "",
-      toolPriorityGuidance(config.toolPriority),
-    ].filter(Boolean).join("\n\n");
+    const blurb = [controller.hasDeferred() ? DEFERRED_TOOLS_BLURB : "", toolPriorityGuidance(controller.config.toolPriority)]
+      .filter(Boolean).join("\n\n");
 
-    return projectSystemPrompt(event.systemPrompt, promptText, optimized.systemPrompt, blurb);
+    return projectSystemPrompt(event.systemPrompt, prompt, optimized.systemPrompt, blurb);
   });
 
-  // Captured declarations may predate reconciliation. Exclude registered tools
-  // outside the live loadout, but leave provider-native tools unknown to Pi intact.
-  // Policy deferral still wins when the host re-activated a tool (OMP MCP refresh,
-  // or a setActiveTools write that did not land).
-  function requestDeclarationFilter() {
-    const active = new Set(pi.getActiveTools());
-    const deferred = controller.deferredNames();
+  function project(field, apply) {
+    return async event => {
+      if (!controller.config.enabled) return;
+      const { priority, excludes } = await controller.prepareRequest();
+      const value = apply(event[field], priority, excludes);
 
-    const excluded = new Set(pi.getAllTools()
-      .filter(tool => tool.exposure === "hidden" || !active.has(tool.name) || deferred.has(tool.name))
-      .map(tool => tool.name));
+      if (value === event[field]) return;
 
-    return name => excluded.has(name) || controller.isNameBlocked(name);
+      return field === "payload" ? value : { messages: value };
+    };
   }
 
-  // A later-loaded package may change activation after before_agent_start.
-  // Repair policy at each request and project the already-captured transcript.
-  // Pi calls this `context_with_system`; OMP calls it `context`.
-  async function projectRequestContext(event) {
-    if (!config.enabled) return;
-    await Promise.resolve(controller.synchronize());
-    const messages = prioritizeContext(event.messages, config.toolPriority, requestDeclarationFilter());
+  const context = project("messages", prioritizeContext);
+  pi.on("context", context);
+  pi.on("context_with_system", context);
+  pi.on("before_provider_request", project("payload", prioritizePayload));
+  pi.on("tool_call", ({ toolName }) => {
+    if (!controller.isNameBlocked(toolName)) return;
 
-    if (messages !== event.messages) return { messages };
-  }
-
-  pi.on("context", projectRequestContext);
-  pi.on("context_with_system", projectRequestContext);
-  pi.on("before_provider_request", async event => {
-    if (!config.enabled) return;
-    await Promise.resolve(controller.synchronize());
-    const payload = prioritizePayload(event.payload, config.toolPriority, requestDeclarationFilter());
-
-    if (payload !== event.payload) return payload;
+    return { block: true, reason: "DCE blocks this tool: " + toolName + ". Use /deferred unblock to change the policy." };
   });
-  pi.on("tool_call", event => {
-    if (!config.enabled || !controller.isNameBlocked(event.toolName)) return;
-
-    return { block: true, reason: "DCE blocks this tool: " + event.toolName + ". Use /deferred unblock to change the policy." };
-  });
-  // Session-lifetime promotions survive across runs; at the end of a task the
-  // user is offered ONCE per tool to keep it pinned (alwaysActive) for future
-  // sessions. Declined or accepted names are never re-asked this session.
-  // OMP has agent_end (not agent_settled); listen to both.
-
-  async function keepPromotions(ctx, candidates, revision) {
-    try {
-      const keep = await ctx.ui.confirm(
-        "Keep promoted tools?",
-        "Promoted this session: " + candidates.join(", ") +
-        ". Add to alwaysActive so future sessions start with them?",
-      );
-
-      // A dialog belongs to the session that opened it, even if another
-      // session promotes the same names or shutdown restored owned schemas.
-      if (!keep || !config.enabled || revision !== sessionRevision) return;
-      await Promise.resolve(controller.synchronize());
-
-      if (!config.enabled || revision !== sessionRevision) return;
-      const livePromoted = new Set(controller.promotedNames());
-      const stillBlocked = new Set(controller.configuredBlockedNames());
-      candidates = candidates.filter(name => livePromoted.has(name) && !stillBlocked.has(name));
-
-      if (candidates.length === 0) return;
-      const added = addAlwaysActive(candidates);
-      config = loadConfig(undefined, { strict: true });
-      await Promise.resolve(controller.setConfig(config, { resetPromotions: false, clearSessionUnblocks: false }));
-
-      if (revision !== sessionRevision) return;
-      ctx.ui.notify(
-        added.length > 0
-          ? "pinned alwaysActive: " + added.join(", ")
-          : "already pinned: " + candidates.join(", "),
-        "info",
-      );
-    } catch (error) {
-      if (revision !== sessionRevision) return;
-      ctx.ui.notify(
-        "deferred keep-promotion failed: " + (error instanceof Error ? error.message : String(error)),
-        "error",
-      );
-    }
-  }
-
-  function canConfirm(ctx) { return ctx?.hasUI !== false && isFunction(ctx?.ui?.confirm); }
 
   async function onAgentSettled(_event, ctx) {
-    if (!config.enabled) return;
-    const revision = sessionRevision;
+    if (!controller.config.enabled) return;
 
-    if (config.promotionLifetime === "run") {
-      await Promise.resolve(controller.synchronize({ resetPromotions: true }));
+    if (controller.config.promotionLifetime === "run") {
+      await controller.synchronize({ resetPromotions: true });
 
       return;
     }
 
-    if (!canConfirm(ctx)) return;
-    // Reconcile before offering pins: a promoted name that left the registry
-    // (MCP disconnect) must not be written to alwaysActive.
-    await Promise.resolve(controller.synchronize());
+    if (ctx?.hasUI === false || !isFunction(ctx?.ui?.confirm)) return;
+    const session = revision;
+    await controller.synchronize();
 
-    if (!config.enabled || revision !== sessionRevision) return;
-    const pinned = new Set(config.alwaysActive || []);
-    const stillBlocked = new Set(controller.configuredBlockedNames());
+    if (revision !== session || !controller.config.enabled) return;
+    const candidates = controller.pinnable().filter(name => !asked.has(name));
 
-    const candidates = controller.promotedNames()
-      .filter((name) => !promotionKeepAsked.has(name) && !pinned.has(name) && !stillBlocked.has(name));
+    if (!candidates.length) return;
 
-    if (candidates.length === 0) return;
+    for (const name of candidates) asked.add(name);
 
-    for (const name of candidates) promotionKeepAsked.add(name);
+    try {
+      const keep = await ctx.ui.confirm("Keep promoted tools?",
+        "Promoted this session: " + candidates.join(", ") + ". Add to alwaysActive so future sessions start with them?");
 
-    await keepPromotions(ctx, candidates, revision);
+      // The owner session, registry and block list can all change during the dialog.
+      if (!keep || revision !== session || !controller.config.enabled) return;
+      await controller.synchronize();
+
+      if (revision !== session || !controller.config.enabled) return;
+      const live = new Set(controller.pinnable());
+      const names = candidates.filter(name => live.has(name));
+
+      if (!names.length) return;
+      const added = addAlwaysActive(names);
+      await controller.setConfig(loadConfig(undefined, { strict: true }), { resetPromotions: false, clearSessionUnblocks: false });
+
+      if (revision !== session) return;
+      ctx.ui.notify(added.length ? "pinned alwaysActive: " + added.join(", ") : "already pinned: " + names.join(", "), "info");
+    } catch (error) {
+      if (revision === session) ctx.ui.notify("deferred keep-promotion failed: " + (error instanceof Error ? error.message : String(error)), "error");
+    }
   }
 
   pi.on("agent_settled", onAgentSettled);
   pi.on("agent_end", (event, ctx) => {
-    // Pi stays busy through retries/continuations; its agent_settled is final.
-    // Older hosts without settlement keep the idle agent_end fallback.
-    // OMP reports busy at agent_end and marks continuations with willContinue.
-    if (event && Object.hasOwn(event, "willContinue")) {
-      if (event.willContinue === true) return;
-    } else if (isFunction(ctx?.isIdle) && !ctx.isIdle()) return;
+    // OMP reports continuations explicitly. Pi can still be busy retrying at agent_end.
+    if (event && Object.hasOwn(event, "willContinue") ? event.willContinue === true : isFunction(ctx?.isIdle) && !ctx.isIdle()) return;
 
     return onAgentSettled(event, ctx);
   });

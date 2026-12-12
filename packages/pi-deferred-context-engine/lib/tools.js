@@ -3,7 +3,6 @@ import { isObject, isString } from "./decode.js";
 import { descriptionPreview, filterRows, rankCapabilities } from "./catalog.js";
 import { deferredRenderer } from "./render.js";
 import { effectivePolicy, partitionSkills, readSkill } from "./context.js";
-import { SPINE_NAMES } from "./config.js";
 import { SEARCH_KIND_VALUES, SEARCH_LIMIT_HARD_CAP, LIST_CAPABILITY_STATES, parseToolNames, parseSearchToolsParams } from "./params.js";
 
 function result(text, details) { return { content: [{ type: "text", text }], details }; }
@@ -22,27 +21,6 @@ function skillRows(skills, config) {
   }));
 }
 
-function partitionMatches(matches) {
-  const toolNames = [];
-  const skillNames = [];
-  let topSkill = null;
-  let topSkillScore = -1;
-
-  for (const match of matches) {
-    if (match.kind === "tool") toolNames.push(match.name);
-    else {
-      skillNames.push(match.name);
-
-      if (match.score > topSkillScore) {
-        topSkillScore = match.score;
-        topSkill = match.item;
-      }
-    }
-  }
-
-  return { toolNames, skillNames, topSkill };
-}
-
 function promotionSection(promotion) {
   if (promotion.rejected?.length) {
     return "Host rejected activation: " + promotion.rejected.join(", ") +
@@ -53,49 +31,30 @@ function promotionSection(promotion) {
 
   if (promotion.already.length > 0) return "Matching tools already active: " + promotion.already.join(", ");
 
-  if (promotion.blocked && promotion.blocked.length > 0) {
-    return (
-      "Matched tools are blocked by deferred-tools.json: " +
-      promotion.blocked.join(", ") +
-      " (human: /deferred unblock " +
-      promotion.blocked.join(" ") +
-      ")"
-    );
-  }
-
-  return "";
+  return promotion.blocked?.length
+    ? "Matched tools are blocked by deferred-tools.json: " + promotion.blocked.join(", ") + " (human: /deferred unblock " + promotion.blocked.join(" ") + ")"
+    : "";
 }
 
-function skillSection(topSkill, skillNames, maxSkillBytes) {
-  if (topSkill) {
-    try {
-      const content = readSkill(topSkill, maxSkillBytes);
+function skillSection(skill, maxBytes) {
+  if (!skill) return { text: "", loadedSkill: null };
+  const { name, filePath } = skill;
 
-      return {
-        text: "Loaded skill " + topSkill.name + " from " + topSkill.filePath + ":\n\n" + content,
-        loadedSkill: {
-          name: topSkill.name,
-          filePath: topSkill.filePath,
-          bytes: Buffer.byteLength(content),
-        },
-      };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+  try {
+    const content = readSkill(skill, maxBytes);
 
-      return {
-        text: "Matched skill " + topSkill.name + " but failed to load: " + message,
-        loadedSkill: null,
-      };
-    }
+    return {
+      text: "Loaded skill " + name + " from " + filePath + ":\n\n" + content,
+      loadedSkill: { name, filePath, bytes: Buffer.byteLength(content) },
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+
+    return { text: "Matched skill " + name + " but failed to load: " + message, loadedSkill: null };
   }
-
-  return {
-    text: skillNames.length > 0 ? "Related deferred skills: " + skillNames.join(", ") : "",
-    loadedSkill: null,
-  };
 }
 
-export function registerDeferredTools(pi, controller, getConfig, getSkills) {
+export function registerDeferredTools(pi, controller, getSkills) {
   pi.registerTool({
     name: "list_capabilities",
     ...deferredRenderer("list_capabilities"),
@@ -114,8 +73,8 @@ export function registerDeferredTools(pi, controller, getConfig, getSkills) {
 
       if (params.filter !== undefined && !isString(params.filter)) return invalidParams("filter must be a string");
 
-      const rows = filterRows([...controller.catalog(), ...skillRows(getSkills(), getConfig())], params)
-        .sort((left, right) => left.kind.localeCompare(right.kind) || left.name.localeCompare(right.name));
+      const skills = params.kind === "tool" ? [] : filterRows(skillRows(getSkills(), controller.config), params);
+      const rows = params.kind === "skill" ? skills : skills.concat(controller.catalog(params));
 
       const body = rows.map((row) =>
         row.state.padEnd(10) + " " + row.kind.padEnd(5) + " " + row.name +
@@ -130,15 +89,7 @@ export function registerDeferredTools(pi, controller, getConfig, getSkills) {
     name: "search_tools",
     ...deferredRenderer("search_tools"),
     exposure: "model-only",
-    prepareLoadout(loadout) {
-      if (!getConfig().enabled) return;
-
-      const deferred = controller.deferredNames();
-
-      return { hiddenDeclarations: loadout.declared.filter(tool =>
-        controller.isNameBlocked(tool.name) || loadout.getExposure(tool.name) === "hidden" || deferred.has(tool.name),
-      ).map(tool => tool.name) };
-    },
+    prepareLoadout: controller.prepareLoadout,
     label: "Search capabilities",
     description: "Search deferred tools or skills by task intent. Promotes matching tools and loads the best matching skill on demand.",
     promptSnippet: "Search deferred tools and skills when the active set cannot perform the task",
@@ -152,22 +103,11 @@ export function registerDeferredTools(pi, controller, getConfig, getSkills) {
       kind: Type.Optional(Type.Union(SEARCH_KIND_VALUES.map((k) => Type.Literal(k)))),
     }),
     async execute(_id, params) {
-      const parsed = parseSearchToolsParams(params, { maxSearchResults: getConfig().maxSearchResults });
+      const parsed = parseSearchToolsParams(params, controller.config);
 
       if (!parsed.ok) return invalidParams(parsed.error);
       const { query, limit, kind } = parsed.value;
-      const active = new Set(pi.getActiveTools());
-
-      const searchableTools = kind === "skill"
-        ? []
-        : pi.getAllTools().filter(
-          (tool) =>
-            !active.has(tool.name) &&
-            tool.exposure !== "hidden" &&
-            !SPINE_NAMES.has(tool.name) &&
-            !controller.isNameBlocked(tool.name),
-        );
-
+      const searchableTools = kind === "skill" ? [] : controller.searchableTools();
       const searchableSkills = kind === "tool" ? [] : getSkills();
       const matches = rankCapabilities(query, searchableTools, searchableSkills, limit);
 
@@ -175,9 +115,9 @@ export function registerDeferredTools(pi, controller, getConfig, getSkills) {
         return result("No deferred capabilities matched: " + query, { matches: [], added: [] });
       }
 
-      const partition = partitionMatches(matches);
-      const promotion = await Promise.resolve(controller.promote(partition.toolNames));
-      const skill = skillSection(partition.topSkill, partition.skillNames, getConfig().maxSkillBytes);
+      const names = matches.flatMap(match => match.kind === "tool" ? [match.name] : []);
+      const promotion = await controller.promote(names);
+      const skill = skillSection(matches.find(match => match.kind === "skill")?.item, controller.config.maxSkillBytes);
       const sections = [promotionSection(promotion), skill.text].filter(Boolean);
       const publicMatches = matches.map(({ item: _item, ...match }) => match);
 
@@ -189,38 +129,23 @@ export function registerDeferredTools(pi, controller, getConfig, getSkills) {
     },
   });
 
-  pi.registerTool({
-    name: "promote_tools",
-    ...deferredRenderer("promote_tools"),
-    exposure: "model-only",
-    label: "Promote tools",
-    description: "Activate specific registered tools by exact name.",
-    parameters: Type.Object({ names: Type.Array(Type.String(), { minItems: 1 }) }),
-    async execute(_id, params) {
-      const parsed = parseToolNames(params?.names);
+  function registerChange(name, label, description, apply) {
+    pi.registerTool({
+      name, label, description,
+      ...deferredRenderer(name),
+      exposure: "model-only",
+      parameters: Type.Object({ names: Type.Array(Type.String(), { minItems: 1 }) }),
+      async execute(_id, params) {
+        const parsed = parseToolNames(params?.names);
 
-      if (!parsed.ok) return invalidParams(parsed.error);
-      const promotion = await Promise.resolve(controller.promote(parsed.value));
+        if (!parsed.ok) return invalidParams(parsed.error);
+        const receipt = await apply(parsed.value);
 
-      return result(JSON.stringify(promotion, null, 2), promotion);
-    },
-  });
+        return result(JSON.stringify(receipt, null, 2), receipt);
+      },
+    });
+  }
 
-  pi.registerTool({
-    name: "demote_tools",
-    ...deferredRenderer("demote_tools"),
-    exposure: "model-only",
-    label: "Demote tools",
-    description: "Deactivate tools by name. Protected spine tools cannot be demoted.",
-    parameters: Type.Object({ names: Type.Array(Type.String(), { minItems: 1 }) }),
-    async execute(_id, params) {
-      const parsed = parseToolNames(params?.names);
-
-      if (!parsed.ok) return invalidParams(parsed.error);
-      const demotion = await Promise.resolve(controller.demote(parsed.value));
-
-      return result(JSON.stringify(demotion, null, 2), demotion);
-    },
-  });
-
+  registerChange("promote_tools", "Promote tools", "Activate specific registered tools by exact name.", controller.promote);
+  registerChange("demote_tools", "Demote tools", "Deactivate tools by name. Protected spine tools cannot be demoted.", controller.demote);
 }

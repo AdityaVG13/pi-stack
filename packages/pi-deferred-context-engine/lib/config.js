@@ -1,6 +1,4 @@
 import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { isString, uniqueNames as uniqueStrings } from "./decode.js";
 import { parseUserConfig, parsePromotionLifetime } from "./config-parse.js";
 import { readConfigText, userConfigPath } from "./config-paths.js";
@@ -9,64 +7,14 @@ export { KNOWN_CONFIG_KEYS, parseUserConfig, parsePromotionLifetime } from "./co
 
 export { standardConfigPaths, inferKindFromInstallPath, detectAgentConfigKind, userConfigPath } from "./config-paths.js";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+export const SPINE_NAMES = new Set(["search_tools"]);
 
-/**
- * Hard spine tool name(s). Never blockable; always pin+demote-guard in the engine.
- */
-const SPINE_TOOL_NAMES = Object.freeze(["search_tools"]);
+function limit(defaults, user, key) {
+  const fallback = defaults[key];
 
-export const SPINE_NAMES = new Set(SPINE_TOOL_NAMES);
+  if (!Number.isInteger(fallback) || fallback <= 0) throw new Error("defaults." + key + " must be a positive integer (config.default.json sole source)");
 
-function positiveInteger(value, fallback) {
-  return Number.isInteger(value) && value > 0 ? value : fallback;
-}
-
-function defaultConfigPath() {
-  return path.join(__dirname, "config.default.json");
-}
-
-function userOrDefault(defaults, user, key) {
-  return user[key] ?? defaults[key];
-}
-
-function promotionLifetime(defaults, user) {
-  if (Object.prototype.hasOwnProperty.call(user, "promotionLifetime")) {
-    const parsed = parsePromotionLifetime(user.promotionLifetime);
-
-    if (parsed.ok) return parsed.value;
-  }
-
-  // Sole source after loadDefaults: config.default.json (no second JS literal "run").
-  const fromDefaults = parsePromotionLifetime(defaults.promotionLifetime);
-
-  if (!fromDefaults.ok) {
-    throw new Error("defaults.promotionLifetime must be run|session (config.default.json)");
-  }
-
-  return fromDefaults.value;
-}
-
-function mergeStringSetting(defaults, user, key, replace = false) {
-  const values = replace
-    ? (user[key] || [])
-    : [...(defaults[key] || []), ...(user[key] || [])];
-
-  return uniqueStrings(values);
-}
-
-/**
- * Require a positive integer already present on package defaults (JSON sole source).
- * Throws rather than dual-encoding a second JS literal.
- */
-function requiredDefaultPositiveInt(defaults, key) {
-  const value = defaults[key];
-
-  if (!Number.isInteger(value) || value <= 0) {
-    throw new Error("defaults." + key + " must be a positive integer (config.default.json sole source)");
-  }
-
-  return value;
+  return Number.isInteger(user[key]) && user[key] > 0 ? user[key] : fallback;
 }
 
 function stripNames(names, denied, warning, warnings) {
@@ -107,72 +55,45 @@ export function stripBlockedConflicts(blockedTools, alwaysActive, neverDefer, de
     neverDefer: strip(neverDefer, "neverDefer"), deferredNames: strip(deferredNames, "deferredNames"), warnings };
 }
 
-/**
- * Merge defaults + closed user partial into a closed runtime Config.
- * Does not re-spread open `...user` (unknown keys cannot re-enter).
- * Package numeric/bool defaults come from config.default.json (via loadDefaults);
- * no second JS literal fallbacks for maxSearchResults / maxSkillBytes / promotionLifetime.
- *
- * List semantics (kept distinct -- not duals):
- * - alwaysActive: pin into active set on synchronize (replaceAlwaysActive controls merge)
- * - neverDefer: demote-guard + never auto-defer (replaceNeverDefer controls merge)
- * - blockedTools: hard deny -- inactive, not searchable, promote refused (replaceBlockedTools)
- * Defaults may list the same stock tools in both pin lists; that is composition of both roles, not dual representation.
- *
- * DCE-O6: deferredNames ∩ (alwaysActive ∪ neverDefer) is stripped from deferredNames
- * (protected role wins). Block then wins over pin/guard/defer name lists.
- */
+// Pin and guard lists merge unless explicitly replaced. A priority order replaces wholesale.
 export function mergeConfig(defaults, user = {}) {
+  const lists = (key, replace = false) => uniqueStrings([
+    ...(replace ? [] : defaults[key] ?? []), ...(user[key] ?? []),
+  ]);
+
   const replaceAlwaysActive = user.replaceAlwaysActive === true;
   const replaceNeverDefer = user.replaceNeverDefer === true;
   const replaceBlockedTools = user.replaceBlockedTools === true;
+  const pins = lists("alwaysActive", replaceAlwaysActive);
+  const guards = lists("neverDefer", replaceNeverDefer);
+  const deferred = stripDeferredProtectedConflicts(pins, guards, lists("deferredNames"));
+  const roles = stripBlockedConflicts(lists("blockedTools", replaceBlockedTools), pins, guards, deferred.deferredNames);
+  const selected = parsePromotionLifetime(user.promotionLifetime);
+  const lifetime = selected.ok ? selected : parsePromotionLifetime(defaults.promotionLifetime);
 
-  const alwaysActive = mergeStringSetting(defaults, user, "alwaysActive", replaceAlwaysActive);
-  const neverDefer = mergeStringSetting(defaults, user, "neverDefer", replaceNeverDefer);
-  const deferConflict = stripDeferredProtectedConflicts(alwaysActive, neverDefer, mergeStringSetting(defaults, user, "deferredNames"));
-
-  const blockedMerged = mergeStringSetting(defaults, user, "blockedTools", replaceBlockedTools);
-  const blockConflict = stripBlockedConflicts(blockedMerged, alwaysActive, neverDefer, deferConflict.deferredNames);
+  if (!lifetime.ok) throw new Error("defaults.promotionLifetime must be run|session (config.default.json)");
 
   return {
-    enabled: userOrDefault(defaults, user, "enabled"),
-    deferByDefault: userOrDefault(defaults, user, "deferByDefault"),
-    // Booleans: package defaults must supply keys (config.default.json); no dual JS true literals.
-    deferSkills: userOrDefault(defaults, user, "deferSkills"),
-    deduplicateContext: userOrDefault(defaults, user, "deduplicateContext"),
-    replaceAlwaysActive,
-    replaceNeverDefer,
-    replaceBlockedTools,
-    promotionLifetime: promotionLifetime(defaults, user),
-    maxSearchResults: positiveInteger(user.maxSearchResults, requiredDefaultPositiveInt(defaults, "maxSearchResults")),
-    maxSkillBytes: positiveInteger(user.maxSkillBytes, requiredDefaultPositiveInt(defaults, "maxSkillBytes")),
-    alwaysActive: blockConflict.alwaysActive,
-    neverDefer: blockConflict.neverDefer,
-    deferredNames: blockConflict.deferredNames,
-    deferredPrefixes: mergeStringSetting(defaults, user, "deferredPrefixes"),
-    blockedTools: blockConflict.blockedTools,
-    blockedPrefixes: mergeStringSetting(defaults, user, "blockedPrefixes"),
-    activeSkills: mergeStringSetting(defaults, user, "activeSkills"),
+    enabled: user.enabled ?? defaults.enabled,
+    deferByDefault: user.deferByDefault ?? defaults.deferByDefault,
+    deferSkills: user.deferSkills ?? defaults.deferSkills,
+    deduplicateContext: user.deduplicateContext ?? defaults.deduplicateContext,
+    replaceAlwaysActive, replaceNeverDefer, replaceBlockedTools,
+    promotionLifetime: lifetime.value,
+    maxSearchResults: limit(defaults, user, "maxSearchResults"),
+    maxSkillBytes: limit(defaults, user, "maxSkillBytes"),
+    alwaysActive: roles.alwaysActive, neverDefer: roles.neverDefer, deferredNames: roles.deferredNames,
+    deferredPrefixes: lists("deferredPrefixes"), blockedTools: roles.blockedTools,
+    blockedPrefixes: lists("blockedPrefixes"), activeSkills: lists("activeSkills"),
     compactSchemas: { ...defaults.compactSchemas, ...user.compactSchemas },
-    // Configured routing priority: user list replaces defaults wholesale when
-    // present (merging two orders is ambiguous). Empty = registration order.
     toolPriority: uniqueStrings(user.toolPriority ?? defaults.toolPriority ?? []),
   };
 }
 
-function loadDefaults() {
-  const raw = JSON.parse(fs.readFileSync(defaultConfigPath(), "utf8"));
-
-  return mergeConfig(raw, {});
-}
-
-/** Cached package defaults from config.default.json (sole default source). */
-let _packageDefaults;
+let defaults;
 
 export function packageDefaults() {
-  if (!_packageDefaults) _packageDefaults = loadDefaults();
-
-  return _packageDefaults;
+  return defaults ??= mergeConfig(JSON.parse(fs.readFileSync(new URL("./config.default.json", import.meta.url), "utf8")));
 }
 
 export function loadConfig(configPath = userConfigPath(), { strict = false } = {}) {
@@ -183,9 +104,7 @@ export function loadConfig(configPath = userConfigPath(), { strict = false } = {
     const raw = JSON.parse(readConfigText(configPath));
     const parsed = parseUserConfig(raw, { strict });
 
-    if (!parsed.ok) {
-      throw new Error(parsed.error);
-    }
+    if (!parsed.ok) throw new Error(parsed.error);
 
     return mergeConfig(defaults, parsed.value);
   } catch (error) {
@@ -198,48 +117,26 @@ export function loadConfig(configPath = userConfigPath(), { strict = false } = {
   }
 }
 
-/**
- * Auto-defer policy only. neverDefer blocks auto-deferral.
- * alwaysActive is NOT consulted here -- pin force is synchronize's job (distinct DCE-D1 semantics).
- * Blocked tools are handled separately via isBlocked (not deferred).
- */
-function policyName(name) { return isString(name) && name.length > 0 && !SPINE_NAMES.has(name); }
+// Index once per operation: config arrays can be edited in place between host calls.
+export function compileToolPolicy(config, exemptions = new Set()) {
+  const pins = new Set([...SPINE_NAMES, ...(config.alwaysActive ?? [])]);
+  const guards = new Set([...SPINE_NAMES, ...(config.neverDefer ?? [])]);
+  const deferred = new Set(config.deferredNames);
+  const blocked = new Set(config.blockedTools);
+  const prefixes = (config.blockedPrefixes ?? []).filter(prefix => isString(prefix) && prefix.length);
+  const eligible = name => config.enabled && isString(name) && name.length > 0;
 
-export function shouldDefer(name, config) {
-  if (!config.enabled || !policyName(name)) return false;
+  function configuredBlock(name) {
+    return Boolean(eligible(name) && !SPINE_NAMES.has(name) &&
+      (blocked.has(name) || prefixes.some(prefix => name.startsWith(prefix))));
+  }
 
-  if ((config.neverDefer || []).includes(name)) return false;
+  function defers(name) {
+    return Boolean(eligible(name) && !guards.has(name) && (config.deferByDefault || deferred.has(name) ||
+      config.deferredPrefixes?.some(prefix => name.startsWith(prefix))));
+  }
 
-  if ((config.deferredNames || []).includes(name)) return true;
-
-  if ((config.deferredPrefixes || []).some((prefix) => name.startsWith(prefix))) return true;
-
-  return Boolean(config.deferByDefault);
-}
-
-/**
- * Hard-deny policy. Stronger than defer: not searchable, promote refused.
- * Spine is never blocked (defense in depth even if listed in config).
- * Session exceptions (human /deferred unblock) are passed via sessionUnblocked.
- * When DCE is disabled, block is inactive (same restore semantics as defer-off).
- *
- * @param {string} name
- * @param {object} config
- * @param {{ sessionUnblocked?: Set<string>|string[] }} [opts]
- */
-function sessionAllows(name, names) {
-  if (!names) return false;
-
-  return names instanceof Set ? names.has(name) : names.includes(name);
-}
-
-export function isBlocked(name, config, opts = {}) {
-  if (!config || !config.enabled || !policyName(name)) return false;
-
-  if (sessionAllows(name, opts.sessionUnblocked)) return false;
-
-  return (config.blockedTools || []).includes(name) ||
-    (config.blockedPrefixes || []).some(prefix => isString(prefix) && prefix.length > 0 && name.startsWith(prefix));
+  return { pins, guards, defers, configuredBlock, blocks: name => !exemptions.has(name) && configuredBlock(name) };
 }
 
 /** True when any block list/prefix is configured (triggers CAUTION UX). */

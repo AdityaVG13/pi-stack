@@ -1,112 +1,78 @@
 import { isString, isObject } from "./decode.js";
 
-export const KNOWN_CONFIG_KEYS = Object.freeze([
-  "enabled", "deferByDefault", "deferSkills", "deduplicateContext", "promotionLifetime",
-  "maxSearchResults", "maxSkillBytes", "compactSchemas", "replaceAlwaysActive", "replaceNeverDefer",
-  "replaceBlockedTools", "alwaysActive", "neverDefer", "deferredNames", "deferredPrefixes", "blockedTools",
-  "blockedPrefixes", "activeSkills", "toolPriority",
-]);
+const flag = value => value === true || value === false ? null : " must be a boolean";
 
-const knownKeys = new Set(KNOWN_CONFIG_KEYS);
+const positive = value => Number.isInteger(value) && value > 0 ? null : " must be a positive integer";
 
-const booleanKeys = ["enabled", "deferByDefault", "deferSkills", "deduplicateContext", "replaceAlwaysActive", "replaceNeverDefer", "replaceBlockedTools"];
+const lifetime = value => value === "run" || value === "session" ? null : " must be run|session";
 
-const integerKeys = ["maxSearchResults", "maxSkillBytes"];
-
-const listKeys = ["alwaysActive", "neverDefer", "deferredNames", "deferredPrefixes", "blockedTools", "blockedPrefixes", "activeSkills", "toolPriority"];
-
-const isBoolean = value => value === true || value === false;
-
-const isPositive = value => Number.isInteger(value) && value > 0;
-
-const isJsonObject = value => value !== null && isObject(value) && !Array.isArray(value);
-
-const has = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
-
-export function parsePromotionLifetime(value) {
-  return value === "run" || value === "session"
-    ? { ok: true, value } : { ok: false, error: "promotionLifetime must be run|session" };
-}
-
-function listError(value, strict) {
+function names(value, strict) {
   if (!Array.isArray(value)) return " must be an array of strings";
 
-  if (strict && value.some(item => !isString(item))) return " must contain only strings";
-
-  return null;
+  return strict && !value.every(isString) ? " must contain only strings" : null;
 }
 
-function readFields(raw, value, keys, errorFor, strict) {
-  for (const key of keys) {
-    if (raw[key] === undefined) continue;
-    const error = errorFor(raw[key], strict);
-
-    if (error && strict) return { ok: false, error: key + error };
-
-    if (!error) value[key] = raw[key];
-  }
-
-  return null;
-}
-
-const compactFields = {
-  enabled: { valid: isBoolean, error: " must be a boolean" },
-  maxParamDescriptionChars: { valid: isPositive, error: " must be a positive integer" },
-  keepFull: { valid: value => Array.isArray(value) && value.every(item => isString(item) && item.length > 0),
-    error: " must be an array of non-empty strings", copy: value => [...value] },
+const compact = {
+  enabled: flag,
+  maxParamDescriptionChars: positive,
+  keepFull: value => Array.isArray(value) && value.every(name => isString(name) && name.length)
+    ? null : " must be an array of non-empty strings",
 };
 
-function parseCompactSchemas(raw, strict) {
-  if (!isJsonObject(raw)) return strict
-    ? { ok: false, error: "compactSchemas must be a JSON object" } : { ok: true, present: false };
-  const unknown = Object.keys(raw).filter(key => !has(compactFields, key));
+// This order defines the first strict-mode diagnostic. Unknown keys never enter runtime policy.
+const fields = {
+  enabled: flag, deferByDefault: flag, deferSkills: flag, deduplicateContext: flag,
+  replaceAlwaysActive: flag, replaceNeverDefer: flag, replaceBlockedTools: flag,
+  promotionLifetime: lifetime, maxSearchResults: positive, maxSkillBytes: positive,
+  alwaysActive: names, neverDefer: names, deferredNames: names, deferredPrefixes: names,
+  blockedTools: names, blockedPrefixes: names, activeSkills: names, toolPriority: names,
+  compactSchemas: compact,
+};
 
-  if (strict && unknown.length > 0) return { ok: false, error: "unknown compactSchemas key(s): " + unknown.join(", ") };
-  const value = {};
+export const KNOWN_CONFIG_KEYS = Object.freeze(Object.keys(fields));
 
-  for (const [key, rule] of Object.entries(compactFields)) {
-    if (!has(raw, key)) continue;
+/** @returns {{ok:true, value:"run"|"session"} | {ok:false, error:string}} */
+export function parsePromotionLifetime(value) {
+  return lifetime(value) ? { ok: false, error: "promotionLifetime must be run|session" } : { ok: true, value };
+}
 
-    if (!rule.valid(raw[key])) {
-      if (strict) return { ok: false, error: "compactSchemas." + key + rule.error };
-    } else value[key] = rule.copy ? rule.copy(raw[key]) : raw[key];
+function decode(raw, rules, strict, path = "") {
+  const label = path ? "compactSchemas" : "config";
+
+  if (!isObject(raw)) return { ok: false, error: label + " must be a JSON object" };
+
+  if (strict) {
+    const unknown = Object.keys(raw).filter(name => !Object.hasOwn(rules, name));
+
+    if (unknown.length) return { ok: false, error: "unknown " + label + " key(s): " + unknown.join(", ") };
   }
 
-  return { ok: true, present: true, value };
-}
-
-function readSpecial(raw, value, key, parse, strict) {
-  if (!has(raw, key)) return null;
-  const parsed = parse(raw[key], strict);
-
-  if (!parsed.ok) return strict ? parsed : null;
-
-  if (parsed.present !== false) value[key] = parsed.value;
-
-  return null;
-}
-
-/** Closed partial at the trust edge; field order and first strict error are stable. */
-export function parseUserConfig(raw, { strict = false } = {}) {
-  if (!isJsonObject(raw)) return { ok: false, error: "config must be a JSON object" };
-  const unknown = Object.keys(raw).filter(key => !knownKeys.has(key));
-
-  if (unknown.length > 0 && strict) return { ok: false, error: "unknown config key(s): " + unknown.join(", ") };
   const value = {};
 
-  const phases = [
-    () => readFields(raw, value, booleanKeys, v => isBoolean(v) ? null : " must be a boolean", strict),
-    () => readSpecial(raw, value, "promotionLifetime", parsePromotionLifetime, strict),
-    () => readFields(raw, value, integerKeys, v => isPositive(v) ? null : " must be a positive integer", strict),
-    () => readFields(raw, value, listKeys, listError, strict),
-    () => readSpecial(raw, value, "compactSchemas", parseCompactSchemas, strict),
-  ];
+  for (const [key, validate] of Object.entries(rules)) {
+    if (!Object.hasOwn(raw, key)) continue;
+    const field = raw[key];
 
-  for (const phase of phases) {
-    const error = phase();
+    if (validate === compact) {
+      const nested = decode(field, compact, strict, "compactSchemas.");
 
-    if (error) return error;
+      if (nested.ok) value[key] = nested.value;
+      else if (strict) return nested;
+      continue;
+    }
+
+    // Plain top-level overrides also accept an absent value from JS callers.
+    if (field === undefined && rules === fields && validate !== lifetime) continue;
+    const problem = validate(field, strict);
+
+    if (!problem) value[key] = key === "keepFull" ? [...field] : field;
+    else if (strict) return { ok: false, error: path + key + problem };
   }
 
   return { ok: true, value };
+}
+
+/** @returns {{ok:true, value:Partial<Record<keyof typeof fields, unknown>>} | {ok:false, error:string}} */
+export function parseUserConfig(raw, { strict = false } = {}) {
+  return decode(raw, fields, strict);
 }

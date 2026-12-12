@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { formatCatalog, rankCapabilities } from "../lib/catalog.js";
 import { registerDeferredTools } from "../lib/tools.js";
+import { createDeferredController } from "../lib/engine.js";
 import { formatCompressedSkillIndex, formatSkillIndex, optimizeSystemPrompt, readSkill, schemaAudit } from "../lib/context.js";
 import { prioritizePayload } from "../lib/routing.js";
 
@@ -230,18 +231,30 @@ test("tool and skill catalog previews do not introduce lone surrogates", async (
   const match = rankCapabilities("unicode", [{ name: "unicode", description: description(160) }], [], 1);
   assert.equal(match[0].description, "x".repeat(159));
   const registered = new Map();
-  registerDeferredTools({ registerTool: tool => registered.set(tool.name, tool) }, { catalog: () => [] }, () => ({}), () => tools);
+  registerDeferredTools({ registerTool: tool => registered.set(tool.name, tool) }, { catalog: () => [], config: {} }, () => tools);
   const skills = await registered.get("list_capabilities").execute("unicode", { kind: "skill" });
   assert.equal(skills.details.rows[0].description, "x".repeat(119));
   assert.ok(skills.content[0].text.isWellFormed());
+});
+
+test("catalog filters before sorting and never inspects unrelated capabilities", async () => {
+  const tools = [{ name: "zip" }, { name: "open" }, { name: "scan" }];
+  const registered = new Map();
+  const pi = { registerTool: tool => registered.set(tool.name, tool), getAllTools: () => tools, getActiveTools: () => ["scan", "open"] };
+  const controller = createDeferredController(pi, { enabled: true, deferSkills: false });
+  registerDeferredTools(pi, controller, () => [{ name: "study" }, { name: "apply" }]);
+  const list = async params => (await registered.get("list_capabilities").execute("list", params)).details.rows.map(row => row.name);
+  assert.deepEqual(await list({ state: "active" }), ["apply", "study", "open", "scan"]);
+  assert.deepEqual(await list({ kind: "tool", filter: "S" }), ["scan"]);
+  tools.push({ name: "broken", get description() { throw new Error("unavailable tool"); } });
+  assert.deepEqual(await list({ kind: "skill" }), ["apply", "study"]);
 });
 
 test("list_capabilities does not crash on null params or a non-string filter", async () => {
   const registered = new Map();
   registerDeferredTools(
     { registerTool: tool => registered.set(tool.name, tool) },
-    { catalog: () => [{ kind: "tool", name: "read", state: "active", description: "Read files" }] },
-    () => ({ enabled: true }),
+    { catalog: () => [{ kind: "tool", name: "read", state: "active", description: "Read files" }], config: { enabled: true } },
     () => [{ name: "release-workflow", description: "Ship a release" }],
   );
   const list = registered.get("list_capabilities");

@@ -15,13 +15,6 @@ const SCHEMA_CHILDREN = new Set([
   "contains", "not", "if", "then", "else", "contentSchema",
 ]);
 
-function splitsSurrogate(text, end) {
-  const last = text.charCodeAt(end - 1);
-  const next = text.charCodeAt(end);
-
-  return last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff;
-}
-
 /** The cap includes the suffix; well-formed input never acquires a lone surrogate. */
 export function truncateProse(text, maxChars) {
   if (!isString(text)) return text;
@@ -36,7 +29,7 @@ export function truncateProse(text, maxChars) {
   if (sentence >= Math.floor(maxChars / 2)) return text.slice(0, sentence + 1);
   let end = maxChars - 2;
 
-  if (splitsSurrogate(text, end)) end--;
+  if ((text.codePointAt(end - 1) ?? 0) > 0xffff) end--;
   const slice = text.slice(0, end);
   const wordEnd = slice.lastIndexOf(" ");
 
@@ -47,38 +40,35 @@ function isReversible(target, descriptors) {
   return Object.isExtensible(target) && Object.values(descriptors).every((d) => d.configurable && "value" in d && d.writable);
 }
 
-/** Shared subgraphs may also be literal data or belong to a full-schema tool.
- * Conservatively leave them intact; accessors are never invoked by this scan.
- */
-function sharedSchemaNodes(schemas) {
-  const seen = new Set();
-  const protectedNodes = new Set();
+// Follow data descriptors only. A second path may be JSON literal data or an
+// unpruned tool. An accessor also makes measuring the owner via JSON unsafe.
+function sharedSchemaNodes(schemas, unmeasurable = new Set()) {
+  const seen = new Set(), shared = new Set();
 
-  const pending = schemas.filter(value => Array.isArray(value) || isObject(value))
-    .map(value => ({ value, protect: false }));
+  for (const root of schemas) {
+    const scanned = new Set(), pending = [root];
 
-  while (pending.length > 0) {
-    const { value, protect } = pending.pop();
+    while (pending.length) {
+      const value = pending.pop();
 
-    const shared = protect || seen.has(value);
+      if (!Array.isArray(value) && !isObject(value)) continue;
 
-    if (shared && protectedNodes.has(value)) continue;
-    seen.add(value);
+      if (seen.has(value)) shared.add(value);
 
-    if (shared) protectedNodes.add(value);
-    const descriptors = Object.getOwnPropertyDescriptors(value);
+      if (scanned.has(value)) continue;
+      scanned.add(value);
+      seen.add(value);
 
-    for (const key of Reflect.ownKeys(descriptors)) {
-      const child = descriptors[key].value;
+      for (const key of Reflect.ownKeys(value)) {
+        const descriptor = Object.getOwnPropertyDescriptor(value, key);
 
-      // Primitive annotations cannot alias schema nodes. Avoid stack frames for them.
-      if (Array.isArray(child) || isObject(child)) {
-        pending.push({ value: child, protect: shared });
+        if (descriptor?.get) unmeasurable.add(root);
+        else if (descriptor?.value != null) pending.push(descriptor.value);
       }
     }
   }
 
-  return protectedNodes;
+  return shared;
 }
 
 function editAnnotations(schema, maxChars, undo) {
@@ -106,31 +96,31 @@ function editAnnotations(schema, maxChars, undo) {
   return { descriptors, order };
 }
 
-function pruneChildren(descriptors, order, maxChars, undo, seen, protectedNodes) {
-  for (const key of order) {
-    const value = descriptors[key].value;
-
-    if (SCHEMA_MAPS.has(key) && isObject(value)) {
-      for (const child of Object.values(value)) pruneNode(child, maxChars, undo, seen, protectedNodes);
-    } else if (SCHEMA_CHILDREN.has(key)) {
-      pruneNode(value, maxChars, undo, seen, protectedNodes);
-    }
-  }
-}
-
+// Traverse data descriptors only. Maps contain named schemas, not annotations.
 function pruneNode(schema, maxChars, undo, seen, protectedNodes) {
-  if (!schema || (!Array.isArray(schema) && !isObject(schema)) || seen.has(schema) || protectedNodes.has(schema)) return;
+  const visit = child => pruneNode(child, maxChars, undo, seen, protectedNodes);
+
+  if (!schema || seen.has(schema) || protectedNodes.has(schema)) return;
   seen.add(schema);
 
   if (Array.isArray(schema)) {
-    for (const item of schema) pruneNode(item, maxChars, undo, seen, protectedNodes);
+    for (let i = 0; i < schema.length; i++) visit(Object.getOwnPropertyDescriptor(schema, i)?.value);
 
     return;
   }
 
+  if (!isObject(schema)) return;
   const { descriptors, order } = editAnnotations(schema, maxChars, undo);
 
-  pruneChildren(descriptors, order, maxChars, undo, seen, protectedNodes);
+  for (const key of order) {
+    const child = descriptors[key].value;
+
+    if (protectedNodes.has(child)) continue;
+
+    if (SCHEMA_MAPS.has(key) && isObject(child)) {
+      for (const name of Object.keys(child)) visit(Object.getOwnPropertyDescriptor(child, name)?.value);
+    } else if (SCHEMA_CHILDREN.has(key)) visit(child);
+  }
 }
 
 /** Return an opaque undo log. Failed pruning rolls back only this invocation. */
@@ -184,89 +174,55 @@ export function restorePrunedSchema(undo) {
   }
 }
 
-/** Rebase full schemas before each policy pass; no name-local undo owns an aliased object. */
+/** Undo belongs to the objects we edited, not the (possibly repeated) tool name. */
 export function createSchemaCompactor(getTools, spine) {
-  const compacted = new Map();
-  /** Snapshot of the last applied policy; identical input makes apply a no-op. */
-  let applied = null;
-
-  function compactTool(tool, options, protectedNodes) {
-    const undo = [];
-
-    try {
-      const before = Buffer.byteLength(JSON.stringify(tool.parameters));
-
-      pruneSchemaInPlace(tool.parameters, { maxChars: options.maxParamDescriptionChars, protectedNodes }, undo);
-
-      if (undo.length) compacted.set(tool.name, { undo, savedBytes: before - Buffer.byteLength(JSON.stringify(tool.parameters)) });
-    } catch {
-      restorePrunedSchema(undo);
-      compacted.delete(tool.name);
-    }
-  }
-
-  function compactible(tool, keepFull, promoted) {
-    return !keepFull.has(tool.name) && !promoted.has(tool.name) && tool.parameters && isObject(tool.parameters);
-  }
+  const journal = [];
+  let savedBytes = 0;
+  /** @type {{limit:number, owners:{schema:object, keep:boolean}[]} | undefined} */
+  let applied;
 
   function restore() {
-    for (const entry of [...compacted.values()].reverse()) restorePrunedSchema(entry.undo);
-    compacted.clear();
-    applied = null;
-  }
-
-  /**
-   * Compaction is idempotent for a stable registry. The fingerprint is the
-   * config object, promoted membership, and each tool's name/parameters
-   * identity: the host replaces either when it rebuilds a tool, and owner
-   * mutations are rebased by restorePrunedSchema before any re-prune.
-   */
-  function unchanged(config, promoted, tools) {
-    if (!applied || applied.config !== config) return false;
-    if (applied.promoted.size !== promoted.size) return false;
-    for (const name of promoted) if (!applied.promoted.has(name)) return false;
-    if (applied.names.length !== tools.length) return false;
-
-    for (let i = 0; i < tools.length; i++) {
-      if (applied.names[i] !== tools[i].name || applied.parameters[i] !== tools[i].parameters) return false;
-    }
-
-    return true;
+    for (const undo of journal.reverse()) restorePrunedSchema(undo);
+    journal.length = savedBytes = 0;
+    applied = undefined;
   }
 
   function apply(config, promoted) {
-    const options = config.compactSchemas || {};
-    const enabled = Boolean(config.enabled) && options.enabled === true;
-    const tools = getTools();
+    const options = config.compactSchemas;
 
-    if (enabled && unchanged(config, promoted, tools)) return;
+    if (!config.enabled || options?.enabled !== true) return restore();
+    const limit = options.maxParamDescriptionChars;
+    const full = new Set([...spine, ...promoted, ...(options.keepFull ?? [])]);
+    const owners = getTools().map(({ name, parameters }) => ({ schema: parameters, keep: full.has(name) }));
+    const last = applied;
 
+    if (last && last.limit === limit && last.owners.length === owners.length &&
+        owners.every(({ schema, keep }, i) => schema === last.owners[i].schema && keep === last.owners[i].keep)) return;
     restore();
 
-    if (!enabled) return;
-    const keepFull = new Set([...spine, ...(options.keepFull || [])]);
-    const protectedNodes = sharedSchemaNodes(tools.map(tool => tool.parameters));
+    const unmeasurable = new Set();
+    const protectedNodes = sharedSchemaNodes(owners.map(owner => owner.schema), unmeasurable);
 
-    for (const tool of tools) {
-      if (!compactible(tool, keepFull, promoted)) continue;
-      compactTool(tool, options, protectedNodes);
+    for (const { schema, keep } of owners) {
+      if (keep || unmeasurable.has(schema) || !isObject(schema)) continue;
+      const undo = [];
+
+      try {
+        const before = Buffer.byteLength(JSON.stringify(schema));
+        pruneSchemaInPlace(schema, { maxChars: limit, protectedNodes }, undo);
+
+        if (undo.length) {
+          savedBytes += before - Buffer.byteLength(JSON.stringify(schema));
+          journal.push(undo);
+        }
+      } catch {
+        // A second serialization may also fail. Only commit measured changes.
+        restorePrunedSchema(undo);
+      }
     }
 
-    applied = {
-      config,
-      promoted: new Set(promoted),
-      names: tools.map(tool => tool.name),
-      parameters: tools.map(tool => tool.parameters),
-    };
+    applied = { limit, owners };
   }
 
-  function stats() {
-    let savedBytes = 0;
-
-    for (const entry of compacted.values()) savedBytes += entry.savedBytes;
-
-    return { compactedTools: compacted.size, savedBytes };
-  }
-
-  return { apply, restore, stats };
+  return { apply, restore, stats: () => ({ compactedTools: journal.length, savedBytes }) };
 }

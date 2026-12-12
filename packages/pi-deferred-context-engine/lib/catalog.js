@@ -17,147 +17,97 @@ export function descriptionPreview(value, limit) {
   const text = String(value || "").replace(/\s+/g, " ").trim();
 
   if (text.length <= limit) return text;
-  const end = text.codePointAt(limit - 1) > 0xffff ? limit - 1 : limit;
+  const end = (text.codePointAt(limit - 1) ?? 0) > 0xffff ? limit - 1 : limit;
 
   return text.slice(0, end);
 }
 
-function catalogState(tool, name, deferred, active, blocked) {
+export function catalogState(tool, name, deferred, active, blocked) {
   if (tool.exposure === "hidden") return "hidden";
 
   if (active.has(name)) return "active";
 
-  if (blocked.has(name)) return "blocked";
+  if (blocked(name)) return "blocked";
 
   return deferred.has(name) ? "deferred" : "registered";
 }
 
 function callable(tool, name, active, blocked) {
-  return !blocked.has(name) && (tool.exposure === "codemode" || tool.exposure === "deferred" ||
+  return !blocked(name) && (tool.exposure === "codemode" || tool.exposure === "deferred" ||
     (tool.exposure === "direct" && active.has(name)));
 }
 
-/** Shared row filter for tool and skill catalogs. */
-export function filterRows(rows, { filter, state, kind } = {}) {
-  let filtered = rows;
+/** @param {{ filter?:string, state?:string, kind?:string }} [options] */
+export function filterRows(rows, options = {}) {
+  const { filter, state, kind } = options;
+  const needle = filter?.toLowerCase();
 
-  if (filter) {
-    const needle = filter.toLowerCase();
-    filtered = filtered.filter((row) =>
-      String(row.name ?? "").toLowerCase().includes(needle) || String(row.description ?? "").toLowerCase().includes(needle),
-    );
-  }
-
-  if (state && state !== "all") filtered = filtered.filter((row) => row.state === state);
-
-  if (kind && kind !== "all") filtered = filtered.filter((row) => row.kind === kind);
-
-  return filtered;
+  return rows.filter(row => (!state || state === "all" || row.state === state) &&
+    (!kind || kind === "all" || row.kind === kind) &&
+    (!needle || lower(row.name).includes(needle) || lower(row.description).includes(needle)))
+    .sort((a, b) => String(a.name).localeCompare(String(b.name)));
 }
 
-export function formatCatalog(tools, deferred, active, blocked = new Set()) {
-  return tools
-    .map((tool) => {
-      const name = tool.name ?? "";
-      const state = catalogState(tool, name, deferred, active, blocked);
+/** @param {(name:string) => boolean} [blocked] */
+export function formatCatalog(tools, deferred, active, blocked = () => false) {
+  return tools.map(tool => {
+    const name = tool.name ?? "";
+    const state = catalogState(tool, name, deferred, active, blocked);
+    const row = { kind: "tool", name, state, description: descriptionPreview(tool.description, 120) };
 
-      const row = {
-        kind: "tool",
-        name,
-        state,
-        description: descriptionPreview(tool.description, 120),
-      };
+    // Reachability under host exposure and DCE policy, not a permission grant.
+    if (tool.exposure) {
+      row.exposure = tool.exposure;
+      row.callable = callable(tool, name, active, blocked);
+    }
 
-      if (tool.exposure) {
-        row.exposure = tool.exposure;
-        // Reachability under host exposure and DCE policy, not a permission grant.
-        row.callable = callable(tool, name, active, blocked);
-      }
-
-      return row;
-    })
-    .sort((left, right) => String(left.name).localeCompare(String(right.name)));
+    return row;
+  });
 }
 
-function optionalText(value) {
+function lower(value) {
   return String(value || "").toLowerCase();
 }
 
-function scoreNameTerm(name, nameTerms, term) {
-  if (nameTerms.has(term)) return 10;
+// Owner metadata is mutable. Compare guideline values, not just the array identity.
+const indexed = new WeakMap();
 
-  return name.includes(term) ? 6 : 0;
-}
+function searchIndex(tool) {
+  const { name: source, label, description, promptSnippet } = tool;
+  const guidelines = tool.promptGuidelines || [];
+  const last = indexed.get(tool);
 
-function scoreTextTerm(label, description, prompt, term) {
-  let score = 0;
-
-  if (label.includes(term)) score += 3;
-
-  if (description.includes(term)) score += 2;
-
-  if (prompt.includes(term)) score += 1;
-
-  return score;
-}
-
-/**
- * Parse query once for ranking (O(Q) outside the O(T) tool loop).
- * Sole prep path for scoreToolPrepared (private) / rankCapabilities.
- */
-function prepareQuery(query) {
-  const rawQuery = String(query).toLowerCase().trim();
-  const queryTerms = terms(rawQuery.replace(/[_-]+/g, " "));
-
-  return {
-    rawQuery,
-    queryTerms,
-    normalizedQuery: queryTerms.join(" "),
-  };
-}
-
-/** Per-tool text prep, reused while the tool definition is unchanged. */
-const preparedTools = new WeakMap();
-
-function prepareTool(tool) {
-  const cached = typeof tool === "object" && tool !== null ? preparedTools.get(tool) : undefined;
-
-  if (cached && cached.name === tool.name && cached.label === tool.label && cached.description === tool.description &&
-    cached.promptSnippet === tool.promptSnippet && cached.promptGuidelines === tool.promptGuidelines) return cached;
-  const name = optionalText(tool.name);
+  if (last && last.source === source && last.label === label && last.description === description && last.promptSnippet === promptSnippet &&
+    last.guidelines.length === guidelines.length && last.guidelines.every((text, i) => text === guidelines[i])) return last;
+  const name = lower(source);
   const normalizedName = name.replace(/[_-]+/g, " ");
-  const prepared = {
-    name,
-    normalizedName,
-    nameTerms: new Set(terms(normalizedName)),
-    label: optionalText(tool.label),
-    description: optionalText(tool.description),
-    prompt: [tool.promptSnippet, ...(tool.promptGuidelines || [])].filter(Boolean).join(" ").toLowerCase(),
-    promptSnippet: tool.promptSnippet,
-    promptGuidelines: tool.promptGuidelines,
-  };
 
-  if (typeof tool === "object" && tool !== null) preparedTools.set(tool, prepared);
+  const index = { source, label, description, promptSnippet, guidelines: [...guidelines], name, normalizedName,
+    nameTerms: terms(normalizedName), title: lower(label), body: lower(description),
+    prompt: lower([promptSnippet, ...guidelines].filter(Boolean).join(" ")) };
 
-  return prepared;
+  indexed.set(tool, index);
+
+  return index;
 }
 
-function scoreToolPrepared(prepared, tool) {
-  const { rawQuery, queryTerms, normalizedQuery } = prepared;
+function score({ raw, tokens, normalized }, tool) {
+  const { name, normalizedName, nameTerms, title: label, body: description, prompt } = searchIndex(tool);
+  let points = name === raw ? 64 : normalizedName === normalized ? 32 : 0;
 
-  if (queryTerms.length === 0) return 0;
-  const { name, normalizedName, nameTerms, label, description, prompt } = prepareTool(tool);
+  for (const term of tokens) {
+    points += nameTerms.includes(term) ? 10 : name.includes(term) ? 6 : 0;
 
-  let score = name === rawQuery ? 64 : normalizedName === normalizedQuery ? 32 : 0;
+    if (label.includes(term)) points += 3;
 
-  for (const term of queryTerms) {
-    score += scoreNameTerm(name, nameTerms, term);
-    score += scoreTextTerm(label, description, prompt, term);
+    if (description.includes(term)) points += 2;
+
+    if (prompt.includes(term)) points++;
   }
 
-  if (queryTerms.length > 1 && description.includes(normalizedQuery)) score += 6;
+  if (tokens.length > 1 && description.includes(normalized)) points += 6;
 
-  return score;
+  return points;
 }
 
 function requirePositiveLimit(limit) {
@@ -185,15 +135,19 @@ function insertBounded(top, match, limit) {
 
 export function rankCapabilities(query, tools, skills, limit) {
   limit = requirePositiveLimit(limit);
-  const prepared = prepareQuery(query);
+  const raw = String(query).trim().toLowerCase();
+  const tokens = terms(raw.replace(/[_-]+/g, " "));
+
+  if (!tokens.length) return [];
+  const prepared = { raw, tokens, normalized: tokens.join(" ") };
   const top = [];
 
   for (const [kind, items] of [["tool", tools], ["skill", skills]]) {
     for (const item of items) {
       if (!isString(item.name) || item.name.length === 0) continue;
-      const score = scoreToolPrepared(prepared, item);
+      const points = score(prepared, item);
 
-      if (score > 0) insertBounded(top, { kind, item, score }, limit);
+      if (points > 0) insertBounded(top, { kind, item, score: points }, limit);
     }
   }
 

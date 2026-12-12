@@ -8,18 +8,16 @@ import {
   blockedToolsCautionWarnings,
   emptyPinReplaceWarnings,
   hasBlockedConfig,
-  isBlocked,
+  compileToolPolicy,
   loadConfig,
   mergeConfig,
   packageDefaults,
   removeBlockedTools,
-  shouldDefer,
   stripBlockedConflicts,
   stripDeferredProtectedConflicts,
 } from "../lib/config.js";
 
 test("merges user lists without losing protected defaults", () => {
-  // DCE-D9: mergeConfig requires package defaults for numeric/bool keys (JSON sole source)
   const base = packageDefaults();
 
   const merged = mergeConfig(
@@ -29,8 +27,8 @@ test("merges user lists without losing protected defaults", () => {
 
   assert.deepEqual(merged.alwaysActive, ["read", "custom_spine"]);
   assert.equal(merged.deferByDefault, false);
-  assert.equal(shouldDefer("mcp_github_issue", merged), true);
-  assert.equal(shouldDefer("custom_spine", merged), false);
+  assert.equal(compileToolPolicy(merged).defers("mcp_github_issue"), true);
+  assert.equal(compileToolPolicy(merged).defers("custom_spine"), false);
 });
 
 test("falls back safely on malformed startup config and reports strict reloads", () => {
@@ -48,8 +46,8 @@ test("ships portable defaults (empty pins) and supports complete spine replaceme
   assert.deepEqual(defaults.alwaysActive, []);
   assert.deepEqual(defaults.neverDefer, []);
   assert.deepEqual(defaults.blockedTools, []);
-  assert.equal(shouldDefer("read", defaults), true);
-  assert.equal(shouldDefer("search_tools", defaults), false);
+  assert.equal(compileToolPolicy(defaults).defers("read"), true);
+  assert.equal(compileToolPolicy(defaults).defers("search_tools"), false);
 
   const replaced = mergeConfig(defaults, {
     replaceAlwaysActive: true,
@@ -62,10 +60,10 @@ test("ships portable defaults (empty pins) and supports complete spine replaceme
   assert.deepEqual(replaced.alwaysActive, ["critical_tool"]);
   assert.deepEqual(replaced.neverDefer, ["critical_tool"]);
   assert.equal(replaced.promotionLifetime, "session");
-  assert.equal(shouldDefer("read", replaced), true);
+  assert.equal(compileToolPolicy(replaced).defers("read"), true);
 });
 
-test("shouldDefer uses neverDefer only (alwaysActive is pin, not auto-defer dual)", () => {
+test("only guards exclude automatic deferral; pins are applied at synchronization", () => {
   const alwaysOnly = {
     enabled: true,
     deferByDefault: true,
@@ -75,9 +73,8 @@ test("shouldDefer uses neverDefer only (alwaysActive is pin, not auto-defer dual
     deferredPrefixes: [],
   };
 
-  // alwaysActive alone does not block shouldDefer -- synchronize pin handles force-active
-  assert.equal(shouldDefer("pinned", alwaysOnly), true);
-  assert.equal(shouldDefer("other", alwaysOnly), true);
+  assert.equal(compileToolPolicy(alwaysOnly).defers("pinned"), true);
+  assert.equal(compileToolPolicy(alwaysOnly).defers("other"), true);
 
   const neverOnly = {
     enabled: true,
@@ -88,8 +85,8 @@ test("shouldDefer uses neverDefer only (alwaysActive is pin, not auto-defer dual
     deferredPrefixes: [],
   };
 
-  assert.equal(shouldDefer("guarded", neverOnly), false);
-  assert.equal(shouldDefer("other", neverOnly), true);
+  assert.equal(compileToolPolicy(neverOnly).defers("guarded"), false);
+  assert.equal(compileToolPolicy(neverOnly).defers("other"), true);
 });
 
 test("emptyPinReplaceWarnings soft-warns empty replace lists", () => {
@@ -246,18 +243,19 @@ test("blockedTools: spine stripped; block wins over pin/defer", () => {
   assert.ok(unit.warnings.some((w) => /spine/.test(w)));
 });
 
-test("isBlocked: names, prefixes, spine immune, sessionUnblocked, enabled gate", () => {
+test("block rules honor exact names, prefixes, spine immunity, session exemptions and the enabled gate", () => {
   const cfg = {
     enabled: true,
     blockedTools: ["grep"],
     blockedPrefixes: ["mcp_bad_"],
   };
 
-  assert.equal(isBlocked("grep", cfg), true);
-  assert.equal(isBlocked("mcp_bad_x", cfg), true);
-  assert.equal(isBlocked("search_tools", { ...cfg, blockedTools: ["search_tools", "grep"] }), false);
-  assert.equal(isBlocked("grep", cfg, { sessionUnblocked: ["grep"] }), false);
-  assert.equal(isBlocked("grep", { ...cfg, enabled: false }), false);
+  const rules = compileToolPolicy(cfg);
+  assert.equal(rules.blocks("grep"), true);
+  assert.equal(rules.blocks("mcp_bad_x"), true);
+  assert.equal(compileToolPolicy({ ...cfg, blockedTools: ["search_tools", "grep"] }).blocks("search_tools"), false);
+  assert.equal(compileToolPolicy(cfg, new Set(["grep"])).blocks("grep"), false);
+  assert.equal(compileToolPolicy({ ...cfg, enabled: false }).blocks("grep"), false);
   assert.equal(hasBlockedConfig(cfg), true);
   assert.equal(hasBlockedConfig({ blockedTools: [], blockedPrefixes: [] }), false);
   const caution = blockedToolsCautionWarnings(cfg);

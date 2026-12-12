@@ -768,3 +768,24 @@ test("hasDeferred tracks live registration, exposure, activation and block chang
   controller.clearSessionUnblocks();
   assert.equal(controller.hasDeferred(), false);
 });
+
+test("search sees prompt guidelines edited in place by a tool owner", () => {
+  const tool = { name: "city", label: "city", description: "city lookup", promptGuidelines: ["forecast"] };
+  assert.equal(rankCapabilities("forecast", [tool], [], 1)[0].name, "city");
+  tool.promptGuidelines[0] = "transit";
+  assert.deepEqual(rankCapabilities("forecast", [tool], [], 1), []);
+  assert.equal(rankCapabilities("transit", [tool], [], 1)[0].name, "city");
+});
+
+test("persisting an exemption preserves activation even after the exact block disappears", () => {
+  const pi = mockPi();
+  const policy = { enabled: true, deferByDefault: true, blockedTools: ["read"] };
+  const controller = createDeferredController(pi, policy);
+  controller.synchronize();
+  controller.sessionUnblock(["read"], { activate: false });
+  controller.setConfig({ ...policy, blockedTools: [] }, { clearSessionUnblocks: false });
+  const result = controller.sessionUnblock(["read", "bash"]);
+  assert.deepEqual(result.notBlocked, ["read", "bash"]);
+  assert.deepEqual(result.promotion.added, ["read"]);
+  assert.deepEqual(pi.getActiveTools(), ["search_tools", "read"]);
+});

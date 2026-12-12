@@ -2,7 +2,15 @@
 
 ## 0.6.2
 
+### Changed
+
+- Index exact policy names per operation and share activation decisions across host hooks and commands.
+- Filter by capability kind before building the catalog. Index typed names once per `/deferred unblock` completion.
+
 ### Fixed
+
+- Refresh search rankings when tool owners edit prompt guidelines in place.
+- Restore each compacted schema even when registrations share a name. Leave shared schema maps and accessors alone.
 
 - Restore custom calls for all four tools on Pi and preserve expanded calls on OMP ([#5](https://github.com/AdityaVG13/pi-stack/issues/5)).
 - Support invalidation on session resume. Clip compact rows and wrap expanded results to the host's terminal width without changing model output.
